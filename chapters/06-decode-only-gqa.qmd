@@ -4,8 +4,6 @@
 
 本章对应原仓库的 `decode_only/` 工业加速版本，带你走出 `luz` 封装，用原生 `torch` 循环手写梯度累加、分组权重衰减与混合精度控制，并把注意力底座升级为大模型主流标配——分组查询注意力（GQA）与 KV Cache 增量解码。
 
----
-
 ## 统计直觉与问题提出
 
 ### 为何要写原生循环？
@@ -116,8 +114,6 @@ flowchart TD
   class ROPE,REP,SDPA gqa
 ```
 
----
-
 ## R torch 源码拆解与示例
 
 本章提炼后的教学模块位于 `R/decode_only_gqa.R`（对应原仓库 `decode_only/Block_GQA_KVcache.R`、`decode_only_model.R`、`01_pretrain.R` 与 `02_inference.R`），独立完整脚本见 `scripts/toy_ch06_decode_only_gqa.R`。
@@ -226,7 +222,6 @@ ggplot(df_bench, aes(x = gen_len, y = time_sec, color = mode)) +
   )
 ```
 
----
 
 ## 实验复盘与踩坑实录
 
@@ -237,7 +232,6 @@ ggplot(df_bench, aes(x = gen_len, y = time_sec, color = mode)) +
 3. 工程细节的综合权衡：
    将 SwiGLU 隐层宽度向上对齐到 64 的倍数（`853 -> 896`）使基础 MHA 参数从 `15.08 M` 微增到 `15.41 M`，而开启 `n_kv_heads = 2` 的 GQA 后总参数反而下降至 `14.18 M`，同时把推理期的 KV Cache 显存直接削减为原来的四分之一。这套组合拳构成了后续第 7 章 MoE 模型的直接底座。
 
----
 
 ## 本章代码与原仓库映射
 

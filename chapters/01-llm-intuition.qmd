@@ -279,7 +279,6 @@ cat(sprintf("Full 预设: V=%d, D=%d, L=%d, H=%d, S=%d\n",
             full_hp$vocab_size, full_hp$dim, full_hp$n_layers, full_hp$n_heads, full_hp$seq_len))
 ```
 
----
 
 ## 实验复盘与四大短板
 

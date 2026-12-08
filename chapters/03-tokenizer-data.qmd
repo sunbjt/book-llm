@@ -121,17 +121,19 @@ ggplot(df_s, aes(x = jaccard, y = prob, color = config)) +
 %%| echo: false
 %%| label: fig-packing-compare
 %%| fig-cap: "单篇独立填充（浪费算力）与全局二进制 Packing（紧凑连续 + O(1) 字节寻址）对比"
-%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 14, 'rankSpacing': 20, 'padding': 8}}}%%
+%%{init: {'themeVariables': {'fontSize': '14px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 40, 'padding': 18, 'subGraphTitleMargin': {'top': 8, 'bottom': 12}}}}%%
 flowchart TB
-  subgraph BAD["传统单篇 Padding（每篇补齐 512）"]
+  subgraph BAD["传统单篇 Padding"]
     direction LR
     B1["文章 1 (180) + PAD (332)"] --- B2["文章 2 (220) + PAD (292)"]
   end
 
-  subgraph GOOD["全局二进制 Packing（2-byte uint16 连续流）"]
+  subgraph GOOD["全局二进制 Packing"]
     direction LR
     G1["文章 1 (180)"] --> E1["EOS"] --> G2["文章 2 (220)"] --> E2["EOS"] --> G3["文章 3 ..."] --> PAD["末端 PAD 对齐 512"]
   end
+
+  BAD ~~~ GOOD
 
   classDef bad fill:#fee2e2,stroke:#dc2626,stroke-width:1.2px,color:#0f172a;
   classDef doc fill:#e0f2fe,stroke:#0284c7,stroke-width:1.2px,color:#0f172a;
@@ -154,7 +156,7 @@ flowchart TB
 %%| echo: false
 %%| label: fig-data-pipeline
 %%| fig-cap: "双路合成语料清洗、去重、语义过滤与全局 Packing 流水线"
-%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 24, 'padding': 8}}}%%
+%%{init: {'themeVariables': {'fontSize': '14px'}, 'flowchart': {'nodeSpacing': 28, 'rankSpacing': 44, 'padding': 20, 'subGraphTitleMargin': {'top': 8, 'bottom': 12}}}}%%
 flowchart TD
   subgraph SRC["高密度双路合成语料"]
     direction LR
@@ -174,9 +176,9 @@ flowchart TD
 
   AUD(["audit_log 审计日志"])
 
-  SRC --> C1
-  C4 --> P1
-  C2 -. "拦截原因" .-> AUD
+  SRC --> CLEAN
+  CLEAN --> PACK
+  CLEAN -. "拦截原因" .-> AUD
 
   classDef src fill:#e0f2fe,stroke:#0284c7,stroke-width:1.5px,color:#0f172a;
   classDef cln fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a;

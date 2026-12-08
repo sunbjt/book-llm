@@ -49,8 +49,8 @@ main.content :not(pre) > code {
 pre.mermaid {
   display: flex;
   justify-content: center;
-  margin: 0.75rem auto;
-  padding: 0.65rem 0.9rem;
+  margin: 1rem auto;
+  padding: 1rem 1.25rem;
   background-color: var(--bs-tertiary-bg, #f8f9fa);
   border: 1px solid var(--bs-border-color, #dee2e6);
   border-radius: 10px;
@@ -70,7 +70,7 @@ pre.mermaid svg {
 #fig-data-pipeline svg[id^="mermaid-"],
 #fig-watermark-loop pre.mermaid svg,
 #fig-watermark-loop svg[id^="mermaid-"] {
-  max-height: 440px;
+  max-height: 640px;
   width: auto !important;
   max-width: 100%;
 }

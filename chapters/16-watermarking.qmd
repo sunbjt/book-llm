@@ -66,7 +66,7 @@ $$
 %%| echo: false
 %%| label: fig-watermark-loop
 %%| fig-cap: "不改动模型参数的滑动绿名单水印注入与双样本隔离假设检验闭环"
-%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 20, 'padding': 8}}}%%
+%%{init: {'themeVariables': {'fontSize': '14px'}, 'flowchart': {'nodeSpacing': 36, 'rankSpacing': 52, 'padding': 22, 'subGraphTitleMargin': {'top': 10, 'bottom': 14}}}}%%
 flowchart TB
     classDef ctx fill:#f8fafc,stroke:#64748b,color:#0f172a
     classDef gen fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
@@ -77,19 +77,19 @@ flowchart TB
         C["末尾 k 词元 + 私钥 key"]:::ctx --> H["get_green_list()<br/>保护 RNG 划出 50% 绿名单 Gt"]:::ctx
     end
 
-    subgraph G["2. 推理生成阶段 (仅扰动 Logits)"]
+    subgraph G["2. 推理生成：仅扰动 Logits"]
         direction LR
         L1["raw_logits[Gt] += delta"]:::gen --> L2["/ T · rep_penalty · top_k 采样"]:::gen
     end
 
-    subgraph V["3. 离线审计阶段 (隔离 Prompt · 只计 N 个 gen_ids)"]
+    subgraph V["3. 离线审计：隔离 Prompt"]
         direction LR
-        CNT["滑窗重建 Gt 并统计命中次数"]:::ver --> STAT["二项 Z-Score & lower.tail p 值"]:::ver
+        CNT["滑窗重建 Gt 统计命中次数<br/>（只计 N 个 gen_ids）"]:::ver --> STAT["二项 Z-Score & lower.tail p 值"]:::ver
     end
 
-    H --> L1
-    L2 -->|"产出 (prompt_ids, gen_ids)"| CNT
-    H -. "持有同一私钥" .-> CNT
+    HASH --> G
+    G -->|"产出 (prompt_ids, gen_ids)"| V
+    HASH -. "持有同一私钥" .-> V
 ```
 
 ## R torch 源码拆解与示例

@@ -249,8 +249,6 @@ ggplot(top_bad, aes(x = token, y = avg_loss, fill = freq)) +
   )
 ```
 
----
-
 ## 实验复盘与踩坑实录
 
 1. 全量语料上的 PMI 盲区暴露：

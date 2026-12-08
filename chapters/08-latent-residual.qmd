@@ -68,8 +68,6 @@ flowchart LR
   class HEAD loss
 ```
 
----
-
 ## R torch 源码拆解与示例
 
 本章提炼后的教学模块位于 `R/lrp_model.R`（对应原仓库 `latent_residual/LRP_model.R` 与 `03_sft_train.R`），完整可运行脚本见 `scripts/toy_ch08_lrp.R`。
@@ -253,8 +251,6 @@ ggplot(df_sub, aes(x = task, y = acc, fill = model)) +
 ```
 
    显式预测语义增量 $\Delta \mathbf{H}$ 使得潜空间表示更加平滑连续：这种连续性赋予了模型更强的常识记忆（`44.0%`）和抵御干扰/指令攻击的鲁棒性（`40.0%` / `48.0%`，均为五类模型最高），但也削弱了硬性的精确边界判别力（如指代消解 `27.5%` 明显低于 Causal LM 的 `40.0%`）。也正是这一思考，促使我们继续往第 9 章更激进的方向推进：既然连续语义空间如此重要，能不能干脆用对比学习（InfoNCE）来强行塑形潜空间几何？
-
----
 
 ## 本章代码与原仓库映射
 

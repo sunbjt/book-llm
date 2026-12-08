@@ -85,7 +85,7 @@ $$
 %%| echo: false
 %%| label: fig-transformer-block
 %%| fig-cap: "TransformerBlock 内部数据流：Pre-Norm、RoPE 旋转与 SwiGLU 双残差分支"
-%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 24, 'padding': 8}}}%%
+%%{init: {'themeVariables': {'fontSize': '14px'}, 'flowchart': {'nodeSpacing': 28, 'rankSpacing': 44, 'padding': 20, 'subGraphTitleMargin': {'top': 8, 'bottom': 12}}}}%%
 flowchart TD
   X(["输入 x [B, S, D]"])
 
@@ -108,12 +108,12 @@ flowchart TD
   ADD2(("+"))
   Y(["输出 [B, S, D]"])
 
-  X --> N1
+  X --> ATTN
   X -. "残差 1" .-> ADD1
-  OUT --> ADD1
-  ADD1 --> N2
+  ATTN --> ADD1
+  ADD1 --> FFN
   ADD1 -. "残差 2" .-> ADD2
-  W3 --> ADD2
+  FFN --> ADD2
   ADD2 --> Y
 
   classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.5px,color:#0f172a;

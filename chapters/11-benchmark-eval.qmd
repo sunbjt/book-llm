@@ -74,7 +74,7 @@ $$
 %%| echo: false
 %%| label: fig-eval-scoring-flow
 %%| fig-cap: "兼容三大类异构模型架构的长度归一化四选一评测引擎数据流"
-%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 22, 'padding': 8}}}%%
+%%{init: {'themeVariables': {'fontSize': '14px'}, 'flowchart': {'nodeSpacing': 28, 'rankSpacing': 44, 'padding': 20, 'subGraphTitleMargin': {'top': 8, 'bottom': 12}}}}%%
 flowchart TB
     classDef inp fill:#f8fafc,stroke:#64748b,color:#0f172a
     classDef route fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
@@ -84,14 +84,14 @@ flowchart TB
 
     subgraph B["按架构路由还原词表 Logits"]
         direction LR
-        R1["logits: Causal LM / MoE -> out$logits"]:::route
-        R2["pred: LRP / JEPA -> pred %*% W_emb^T"]:::route
-        R3["contrastive: L2 Norm 余弦 / temp"]:::route
+        R1["logits: Causal LM / MoE<br/>-> out$logits"]:::route
+        R2["pred: LRP / JEPA<br/>-> pred %*% W_emb^T"]:::route
+        R3["contrastive: L2 Norm<br/>余弦 / temp"]:::route
     end
 
     S1["nnf_log_softmax -> narrow(start=P, len=C) + gather -> sum / C 取 argmax"]:::score
 
-    Q --> R1 & R2 & R3 --> S1
+    Q --> B --> S1
 ```
 
 ### 核心模块与样本审计
