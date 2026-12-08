@@ -1,0 +1,305 @@
+# 零基础理解大语言模型 {#sec-llm-intuition}
+
+如果你已经熟悉 R 语言的 `torch` 张量运算与 `nn_module`（可参阅作者专著 R `torch` 的姊妹篇），但此前从未接触过大语言模型（LLM）或 Transformer 架构，这一章正是为你准备的“最小认知登机口”。
+
+我们将完全跳过繁复的工业加速技巧，只用最朴素的矩阵乘法、`nn_embedding` 和交叉熵损失，在 30 行核心代码内搭建出一个能够“看懂上文并续写下文”的极简语言模型，同时完成全书实验环境的自检。
+
+## 统计直觉与问题提出
+
+### 文本转为监督样本
+
+神经网络只能处理数字张量，无法直接吞下汉字。因此，构建语言模型的第一步是建立一张词表（Vocabulary），把文本切分并映射为整数编号（Token ID）。例如：
+
+`"<BOS> 今天 天气 晴朗 出门 散步"` $\longrightarrow$ `[1, 2, 3, 4, 5, 6]`
+
+有了整数序列之后，自回归语言模型不需要任何人工标注标签——它直接用错位一位（Shift-by-One）的方式，把同一句话变成一组密集的条件概率预测任务：
+
+| 已知上文输入 $x$ | 预测目标 $y$ | 统计学含义 |
+|---|---|---|
+| `<BOS>` | `今天` | $P(x_2 \mid x_1)$ |
+| `<BOS> 今天` | `天气` | $P(x_3 \mid x_1, x_2)$ |
+| `<BOS> 今天 天气` | `晴朗` | $P(x_4 \mid x_1, x_2, x_3)$ |
+| `<BOS> 今天 天气 晴朗` | `出门` | $P(x_5 \mid x_1, \dots, x_4)$ |
+| `<BOS> 今天 天气 晴朗 出门` | `散步` | $P(x_6 \mid x_1, \dots, x_5)$ |
+
+也就是说，输入长度为 $S$ 的序列 `idx[, 1:S]`，模型要在每一个时间步并行输出词表大小 $V$ 上的概率分布，分别去逼近下一个词元 `idx[, 2:(S+1)]`。
+
+### 全连接层的上下文瓶颈
+
+你可能会想：既然输入是 $S$ 个词元，通过 `nn_embedding(V, D)` 查表就能得到形状为 `[B, S, D]` 的连续向量，直接接几层线性层不就行了吗？
+
+这里有两个本质障碍：
+
+1. 逐位置线性层无法跨词元交流：普通全连接层（如 `nn_linear(D, D)`）只作用在最后一个特征维 `D` 上，第 4 个词“晴朗”根本不知道前面第 2 个词是“今天”还是“昨天”，更不知道第 3 个词是“天气”还是“下雨”。
+2. 如果把整个句子拉平拼接，位置就写死了：一旦上下文长度变化，权重矩阵尺寸就不匹配，而且学到的位置规律无法泛化。
+
+为了同时满足“任意长度都能处理”与“每个词都能主动从前文检索线索”，Transformer 引入了核心机制——因果自注意力（Causal Self-Attention）。
+
+## 核心数学与架构图解
+
+### 自注意力与检索直觉
+
+把句子的隐藏表示 $\mathbf{X} \in \mathbb{R}^{S \times D}$ 想象成会议室里的 $S$ 个人。为了让每个人吸收前文上下文，我们通过三组线性投影，让每个位置生成三个角色向量：
+
+- Query（$\mathbf{Q} = \mathbf{X}\mathbf{W}_Q$）：“我当前缺什么信息？”（检索提问）
+- Key（$\mathbf{K} = \mathbf{X}\mathbf{W}_K$）：“我能提供什么主题线索？”（索引标签）
+- Value（$\mathbf{V} = \mathbf{X}\mathbf{W}_V$）：“我实际携带的语义内容是什么？”（待汇总数值）
+
+第 $i$ 个词对第 $j$ 个词的关注程度，由 $\mathbf{q}_i$ 与 $\mathbf{k}_j$ 的点积相似度决定；再除以 $\sqrt{d}$ 防止高维点积方差过大导致 Softmax 梯度饱和：
+
+$$
+\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{Softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d}} + \mathbf{M}_{\text{causal}}\right)\mathbf{V}
+$$
+
+### 因果掩码防偷看
+
+在训练时，整句话是同时喂进 GPU 的。如果不加限制，第 2 个词就能直接看到第 3 个词的答案，模型就会学会“作弊抄答案”，一旦上线推理（未来词还不存在）就会立刻失灵。
+
+因此，必须在 Softmax 之前加上一个下三角掩码矩阵 $\mathbf{M}_{\text{causal}}$：
+
+$$
+(\mathbf{M}_{\text{causal}})_{i, j} =
+\begin{cases}
+0, & j \le i \quad (\text{允许看自己和过去}) \\
+-\infty, & j > i \quad (\text{禁止偷看未来})
+\end{cases}
+$$
+
+经过 $\text{Softmax}$ 后，上三角 $-\infty$ 的位置权重严格变为 $0$，保证信息只能单向从过去流向现在。
+
+### 注意力、FFN 与残差分工
+
+一个标准的语言模型计算块，总是按“注意力 + 前馈网络”的节奏成对出现，并由残差连接（`x + sublayer(x)`）串联：
+
+- Causal Attention（跨词元交流）：负责在序列维 $S$ 上把相关历史词元的信息加权聚合过来（例如让“出门”聚合“晴朗”的信息）。
+- FFN 前馈网络（单词元消化）：不再跨词元通信，而是独立作用在每个位置的特征维 $D$ 上做非线性重组与记忆提取（例如把“天气+晴朗”转化为对“散步”的倾向）。
+- 残差连接与归一化：`x + sublayer(x)` 让原始语义主干得以保留并让梯度畅通回传；`LayerNorm`（下一章将升级为 `RMSNorm`）则控制每层信号幅度稳定。
+
+### 自回归推理闭环
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-naive-llm-loop
+%%| fig-cap: "朴素自回归语言模型的端到端工作流（训练并行预测，推理逐字循环）"
+flowchart LR
+  TXT(["输入提示词<br/>&lt;BOS&gt; 今天 天气"]) --> TOK["词表映射<br/>IDs: [1, 2, 3]"]
+  TOK --> EMB["词嵌入 + 位置嵌入<br/>[B, S, D]"]
+
+  subgraph BLOCK["极简 Decoder 层"]
+    direction TB
+    ATTN["Causal Self-Attention<br/>下三角掩码：只看过去"] --> ADD1(("残差 +"))
+    ADD1 --> FFN["ReLU FFN<br/>单词元非线性变换"]
+  end
+
+  EMB --> ATTN
+  FFN --> HEAD["线性输出头 lm_head<br/>映射为词表 Logits [B, S, V]"]
+  HEAD --> SOFT["取末位概率 Softmax<br/>选出下一个词: 晴朗"]
+  SOFT -. "拼接回输入序列，进入下一轮预测" .-> TOK
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.5px,color:#0f172a;
+  classDef core fill:#e0f2fe,stroke:#0284c7,stroke-width:1.5px,color:#0f172a;
+  classDef ffn fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a;
+  classDef pred fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a;
+
+  class TXT,TOK io
+  class EMB,ATTN,ADD1 core
+  class FFN ffn
+  class HEAD,SOFT pred
+```
+
+## R torch 源码拆解与示例
+
+### 手搓极简语言模型
+
+下面完全不借助任何高级封装，仅使用基础 `torch` 模块在 10 个中文词元的玩具语料上跑通从训练到自回归续写的全流程（独立脚本见 `scripts/toy_ch01_llm_intuition.R`）：
+
+```{r}
+#| label: ch01-naive-llm
+source("R/config.R")
+torch_manual_seed(42)
+
+# 1. 极简词表与两条 6-token 玩具语料
+vocab <- c("<BOS>", "今天", "天气", "晴朗", "适合", "出门", "散步", "下雨", "在家", "看书")
+id2tok <- function(ids) vocab[ids]
+tok2id <- function(toks) match(toks, vocab)
+
+corpus_tokens <- list(
+  c("<BOS>", "今天", "天气", "晴朗", "出门", "散步"),
+  c("<BOS>", "今天", "下雨", "适合", "在家", "看书")
+)
+corpus_ids <- lapply(corpus_tokens, tok2id)
+
+# 错位构造输入 x (1:5) 与预测目标 y (2:6)
+x_train <- torch_tensor(do.call(rbind, lapply(corpus_ids, function(s) s[1:5])), dtype = torch_long())
+y_train <- torch_tensor(do.call(rbind, lapply(corpus_ids, function(s) s[2:6])), dtype = torch_long())
+
+# 2. 朴素单头因果注意力层
+NaiveCausalAttention <- nn_module(
+  "NaiveCausalAttention",
+  initialize = function(dim) {
+    self$dim <- dim
+    self$q_proj <- nn_linear(dim, dim, bias = FALSE)
+    self$k_proj <- nn_linear(dim, dim, bias = FALSE)
+    self$v_proj <- nn_linear(dim, dim, bias = FALSE)
+    self$out_proj <- nn_linear(dim, dim, bias = FALSE)
+  },
+  forward = function(x) {
+    S <- x$size(2)
+    q <- self$q_proj(x); k <- self$k_proj(x); v <- self$v_proj(x)
+
+    # 缩放点积相似度 [B, S, S]
+    scores <- torch_matmul(q, k$transpose(-2, -1)) / sqrt(self$dim)
+
+    # 下三角因果掩码：上三角填 -1e9，使 Softmax 后权重严格为 0
+    causal_mask <- torch_tril(torch_ones(S, S, device = x$device))
+    scores <- scores$masked_fill(causal_mask == 0, -1e9)
+
+    attn_weights <- nnf_softmax(scores, dim = -1)
+    context <- torch_matmul(attn_weights, v)
+    list(out = self$out_proj(context), weights = attn_weights)
+  }
+)
+
+# 3. 朴素极简自回归语言模型
+NaiveTinyLM <- nn_module(
+  "NaiveTinyLM",
+  initialize = function(vocab_size, dim = 24, max_seq_len = 16) {
+    self$tok_emb <- nn_embedding(vocab_size, dim)
+    self$pos_emb <- nn_embedding(max_seq_len, dim)
+    self$norm1 <- nn_layer_norm(dim)
+    self$attn <- NaiveCausalAttention(dim)
+    self$norm2 <- nn_layer_norm(dim)
+    self$ffn <- nn_sequential(
+      nn_linear(dim, dim * 2),
+      nn_relu(),
+      nn_linear(dim * 2, dim)
+    )
+    self$lm_head <- nn_linear(dim, vocab_size, bias = FALSE)
+  },
+  forward = function(idx) {
+    S <- idx$size(2)
+    pos <- torch_arange(1, S, dtype = torch_long(), device = idx$device)$unsqueeze(1)
+    h <- self$tok_emb(idx) + self$pos_emb(pos)
+
+    attn_res <- self$attn(self$norm1(h))
+    h <- h + attn_res$out
+    h <- h + self$ffn(self$norm2(h))
+
+    list(logits = self$lm_head(h), attn_weights = attn_res$weights)
+  }
+)
+
+# 4. 120 步极简训练与自回归续写
+model <- NaiveTinyLM(vocab_size = length(vocab), dim = 24)
+optimizer <- optim_adamw(model$parameters, lr = 0.03)
+
+for (step in seq_len(120)) {
+  optimizer$zero_grad()
+  out <- model(x_train)
+  loss <- nnf_cross_entropy(out$logits$view(c(-1, length(vocab))), y_train$view(-1))
+  loss$backward()
+  optimizer$step()
+  if (step %in% c(1L, 30L, 60L, 120L)) {
+    cat(sprintf("Step %3d | Cross-Entropy Loss: %.4f\n", step, loss$item()))
+  }
+}
+
+generate_greedy <- function(model, prompt_tokens, max_new_tokens = 3) {
+  model$eval()
+  ids <- tok2id(prompt_tokens)
+  with_no_grad({
+    for (i in seq_len(max_new_tokens)) {
+      idx <- torch_tensor(matrix(ids, nrow = 1), dtype = torch_long())
+      next_logits <- model(idx)$logits[1, length(ids), ]
+      next_id <- as.integer(torch_argmax(next_logits)$item())
+      ids <- c(ids, next_id)
+    }
+  })
+  id2tok(ids)
+}
+
+cat("\n提示词 <BOS> 今天 天气 -> ", paste(generate_greedy(model, c("<BOS>", "今天", "天气")), collapse = " "), "\n")
+cat("提示词 <BOS> 今天 下雨 -> ", paste(generate_greedy(model, c("<BOS>", "今天", "下雨")), collapse = " "), "\n")
+```
+
+### 透视因果注意力矩阵
+
+把训练后模型在第一句 `<BOS> 今天 天气 晴朗 出门` 上的 `attn_weights`（形状 `[5, 5]`）抽出来画成热力图，就能直观看到“下三角因果掩码”是怎么生效的：
+
+```{r}
+#| label: fig-ch01-causal-heatmap
+#| fig-cap: "第一句输入在训练后的因果注意力权重矩阵（上三角严格为 0，每行之和为 1）"
+source("R/plot_theme.R")
+
+model$eval()
+with_no_grad({
+  w <- as.matrix(model(x_train[1:1, ])$attn_weights[1, , ]$to(device = "cpu"))
+})
+
+tokens_s1 <- corpus_tokens[[1]][1:5]
+df_attn <- expand.grid(
+  Query = seq_along(tokens_s1),
+  Key   = seq_along(tokens_s1)
+)
+df_attn$Weight <- as.vector(w)
+df_attn$QueryLabel <- factor(paste0(df_attn$Query, ":", tokens_s1[df_attn$Query]),
+                             levels = rev(paste0(seq_along(tokens_s1), ":", tokens_s1)))
+df_attn$KeyLabel   <- factor(paste0(df_attn$Key, ":", tokens_s1[df_attn$Key]),
+                             levels = paste0(seq_along(tokens_s1), ":", tokens_s1))
+
+ggplot(df_attn, aes(x = KeyLabel, y = QueryLabel, fill = Weight)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = sprintf("%.2f", Weight)),
+            color = ifelse(df_attn$Weight > 0.5, "white", "gray20"), size = 3.5) +
+  scale_fill_gradient(low = "#f8fafc", high = "#0284c7", limits = c(0, 1)) +
+  theme_stat_lab(base_size = 12) +
+  theme(legend.position = "right") +
+  labs(
+    title = "因果自注意力权重矩阵 (Causal Mask 实战效果)",
+    subtitle = "纵轴为当前查询词 (Query)，横轴为被检索的历史词 (Key)",
+    x = "Key (提供线索的历史位置)",
+    y = "Query (正在做预测的当前位置)"
+  )
+```
+
+### 统一实验环境检查
+
+在结束本章前，我们先加载全书通用的环境检测模块 `R/config.R`（对应原仓库 `config.R`），确认本机后端与超参双轨预设：
+
+```{r}
+#| label: ch01-env-check
+env <- detect_lab_env()
+toy_hp  <- get_lab_hparams("toy")
+full_hp <- get_lab_hparams("full")
+
+cat(sprintf("当前运行设备: %s\n", env$mode))
+cat(sprintf("Toy  预设: V=%d, D=%d, L=%d, H=%d, S=%d\n",
+            toy_hp$vocab_size, toy_hp$dim, toy_hp$n_layers, toy_hp$n_heads, toy_hp$seq_len))
+cat(sprintf("Full 预设: V=%d, D=%d, L=%d, H=%d, S=%d\n",
+            full_hp$vocab_size, full_hp$dim, full_hp$n_layers, full_hp$n_heads, full_hp$seq_len))
+```
+
+---
+
+## 实验复盘与四大短板
+
+1. 为什么损失停在 `0.1386` 而不是 `0.0000`？
+   用统计学的眼光审视上面的训练输出，你会发现两个精确的理论值：
+   - 初始 Loss = `2.3440`：10 选 1 均匀随机猜测的理论交叉熵是 $\ln(10) \approx 2.3026$，完全吻合；
+   - 收敛 Loss = `0.1386`：两条语料开头都是 `<BOS> 今天`，第 2 个位置之后等概率分叉为 `"天气"` 与 `"下雨"`。因此第 2 个位置的理论信息熵下界是 $\ln(2) \approx 0.6931$，其余 4 个位置是确定性的 $0$，5 个位置的平均交叉熵下界恰好是 $\frac{\ln(2)}{5} \approx 0.1386$。模型在 60 步左右就达到了这个极简数据的贝叶斯最优下界。
+2. 为什么不能直接用这套朴素原型去训真正的 LLM？
+   这版玩具模型只用来讲通机理；如果要把参数扩展到 15M、序列拉到 512 并在 GPU 上稳定训练，还存在四处明显短板：
+   - 绝对位置嵌入 `nn_embedding(max_seq_len, D)`：把位置直接加到语义上，长度外推能力差，且不具备相对位置不变性 $\longrightarrow$ 第 2 章升级为 RoPE 旋转位置编码；
+   - `nn_layer_norm` 均值计算开销：每次归一化都要做减均值与方差两次遍历，且半精度容易溢出 $\longrightarrow$ 第 2 章升级为 FP32 保护的 RMSNorm；
+   - `nn_relu` 死区与单一前馈通道：负数梯度为零，表达非线性组合效率不如门控结构 $\longrightarrow$ 第 2 章升级为 SwiGLU；
+   - 单头显式 $S \times S$ 注意力矩阵：不仅缺乏多头子空间视角，长序列下显存还会随 $S^2$ 暴涨 $\longrightarrow$ 第 2 章升级为多头并行 + `torch_scaled_dot_product_attention`（SDPA），并用 Weight Tying 省去独立 `lm_head` 的 524 万冗余参数。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/config.R` | 跨平台设备检测与 `toy` / `full` 双轨超参 | `config.R` |
+| `R/plot_theme.R` | 全书统一 `ggplot2` 可视化主题 | — |
+| `scripts/toy_ch01_llm_intuition.R` | 零基础朴素自回归语言模型独立脚本 | —（本书新增引导章） |

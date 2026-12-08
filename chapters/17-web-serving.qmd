@@ -1,0 +1,242 @@
+# 异步流式 Web 服务上线 {#sec-web-serving}
+
+前面十五章走完了语料清洗、六套底座结构探索、统一基准对比、软标签蒸馏与幻觉风控。最后一步是把训练好的 15M 模型部署到一台普通 Linux CPU 云服务器上，对外提供逐字流式响应的 Web 对话服务。
+
+本章拆解自 `stat-llm-lab/server/` 目录（涵盖 `0_run_ui_causal.R`、`0_run_ui_lrp.R`、`generate_stream_causal.R`、`generate_stream_lrp.R` 与原生前端 `www/index.html`），并附上可直接本地拉起演示服务的 [serve_demo.R](https://github.com/sunbjt/book-llm/blob/main/scripts/serve_demo.R)。
+
+
+## 统计直觉与问题提出
+
+### 为什么单线程会假死
+
+与 Python FastAPI/Uvicorn 常用的协程并发模型不同，R 语言主解释器运行在单线程事件循环上。如果把离线推理里的 `for (step in 1:150)` 同步循环直接放进 Web 请求回调里，服务端会碰到两个问题：
+
+1. 事件循环阻塞（Event Loop Starvation）：一段 150 词元的自回归在纯 CPU 上大约耗时 2.4 秒，更长输出或高负载时会超过 8 秒。期间 R 主线程一直留在 `for` 循环内部，既无法把算出的词及时推出网络（页面等待几秒后一次性弹出整段），也处理不了新的 HTTP 请求或心跳包。
+2. 多并发踩踏（Memory Contention）：如果服务端不设并发互斥保护，两个用户同时按下发送键，多个高维隐状态张量在单进程内存和 CPU 线程池里互相穿插，不仅推理延迟瞬间翻倍，还极易打爆轻量云主机的内存上限。
+
+### 流式推送与双引擎差异
+
+网页端实现异步流式推送通常有两条路线：单向 HTTP Server-Sent Events（SSE）和全双工长连接。在本项目 `server/` 的实际工程实现中，我们没有采用单向 SSE，而是选用了基于 `httpuv` 的 HTTP 静态托管 + WebSocket 全双工长连接方案。浏览器通过 `new WebSocket(wsUrl)` 建立一次持久连接后，后端既能逐帧推送明文词元，又能发送控制帧 `[[DONE]]` 与 `[[ERROR]]` 精确驱动前端输入框锁止、断线重连和过载熔断提示。
+
+服务同时支持两条可插拔后端：标准 `Causal LM`（直接从 `out$logits` 取末位预测）与第 8 章表现稳健的 `LRP`（`out$pred` 乘共享词嵌入转置 `tok_emb$weight$t()`），并额外提供在线开关兼容温度缩放、Top-K 裁剪与重复惩罚。
+
+## 核心架构与生产调优
+
+### 协作式事件循环调度
+
+为了在单线程 R 中做出丝滑的打字机流，核心窍门是借助 `later` 包实现协作式时间片切分（Cooperative Yielding）：每次生成循环只向前计算唯一一个新词元，随后不继续往下跑 `for` 循环，而是调用：
+
+```r
+later::later(step_fn, 0.001)
+```
+
+把“算再下一个词元”的接力棒交回 `httpuv` 事件队列并主动让出 1 毫秒控制权。主循环 `while (TRUE) { httpuv::service(100); Sys.sleep(0.01) }` 趁这个缝隙立刻完成 WebSocket 帧写入与新 HTTP 响应，紧接着再唤醒执行下一跳计算。
+
+更隐蔽的一条 R 内存工程细节是可变状态容器的选择：如果闭包内部直接用 `<<-` 反复修改外层局部向量，R 的写时复制与嵌套闭包环境引用容易在长循环中制造无谓拷贝；因此原仓库特意用 `state <- new.env(parent = emptyenv())` 打包可变序列与步数指针，且把常量 `max_ctx <- SEQ_LEN` 提前固化在环境外，实现零额外拷贝的轻量化回调步进。
+
+### 生产级并发与日志闭环
+
+实际公网运行环境下，围绕模型推理还构建了四层外围工程防护：
+
+1. 全局并发互斥锁（`MODEL_BUSY`）：任一时刻只允许一条对话占有推理底座；若生成过程中收到第二个客户端请求，WebSocket 立即返回控制帧 `[[ERROR]]服务器正忙，请稍后再试。` 温和拒绝，防止进程崩溃。
+2. 提示词标点闭环与首词幽灵标点拦截：用户输入常不带句尾标点（如“写一段代码”），服务端若检测到末尾缺少 `[。？！.?!]`，统一自动补全中文句号 `"。"`（比问号更兼容祈使句）。而 SFT 模型常紧跟在句号后习惯性吐出一个多余逗号或冒号，因此推向前端前利用 `state$first_visible` 剥除前导标点，同时注意必须把未修改的原始 `next_token` 原封不动塞回 `state$current_tokens`，否则后续 RoPE 位置序列会与训练分布错位。
+3. 零成本 SFT 数据飞轮（`log_sft_jsonl`）：每次生成 `[[DONE]]` 时，服务端把规范化后的 `{input, output, meta}` 自动追加落盘为一行标准 `qa_data.jsonl`，直接沉淀下一轮 SFT 语料。
+4. 主动垃圾回收（`gc()` + `torch_cuda_empty_cache()`）：在每次完成推送、报错中止及 `ws$onClose` 时主动释放不再引用的中间张量。
+
+### 线上服务全栈交互图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-serving-arch
+%%| fig-cap: "纯 R httpuv + later WebSocket 异步流式推理与 SFT 数据飞轮全链路"
+flowchart TB
+    classDef fe fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef ws fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef loop fill:#fef9c3,stroke:#ca8a04,color:#713f12
+    classDef log fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    BR["浏览器前端 www/index.html (原生 JS WebSocket 客户端)"]:::fe
+
+    subgraph SRV["httpuv 复合服务端 (0_run_ui_*.R)"]
+        direction TB
+        HTTP["GET / -> 返回静态 HTML 页面"]:::ws
+        WS["onWSOpen: 校验 MODEL_BUSY 锁 + 补全句末标点"]:::ws
+        EV["主循环 while(TRUE) { service(100); Sys.sleep(0.01) }"]:::ws
+    end
+
+    subgraph GEN["later 协作式单步推理解耦"]
+        direction TB
+        STEP["step_fn(): 截断上下文 -> Causal/LRP 前向 -> 采样 1 Token"]:::loop
+        FIL["first_visible 过滤前端首标点 (原 ID 入栈)"]:::loop
+        YLD["ws$send(vis_txt) 并注册 later::later(step_fn, 0.001)"]:::loop
+        STEP --> FIL --> YLD --> STEP
+    end
+
+    DONE["终止 (EOS 或上限) -> 发送 [[DONE]] / 解锁 / 追加 qa_data.jsonl / gc()"]:::log
+
+    BR <-->|"HTTP GET / & WebSocket 帧"| SRV
+    WS --> STEP
+    YLD -->|"遇到 EOS"| DONE --> BR
+```
+
+原仓库线上实盘运行的 Web UI 界面截图如下（`https://rtorchbook.cc/llm` 对应前端快照，原生 HTML5 + Tailwind CDN 构建，零 React/Vue 编译链）：
+
+![Stat LLM Lab SFT v0.5 线上全栈流式对话界面实拍](../assets/server.png){#fig-ch17-webui width=88%}
+
+## R torch 源码拆解与示例
+
+### 流式引擎与防御细节
+
+教学模块 [web_serving.R](https://github.com/sunbjt/book-llm/blob/main/R/web_serving.R) 与一键演示脚本 [serve_demo.R](https://github.com/sunbjt/book-llm/blob/main/scripts/serve_demo.R) 将原仓库分散在四个文件中的服务逻辑浓缩为四个正交函数：
+
+1. `ensure_prompt_punctuation` 与 `filter_ghost_punct`（[第 11–30 行](https://github.com/sunbjt/book-llm/blob/main/R/web_serving.R#L11-L30)）：完成提示词句末标点闭环与首词可见标点净化，同时维持 `state$first_visible` 仅在真正输出首个实质字符后才翻转状态。
+2. `generate_stream_async`（[第 34–113 行](https://github.com/sunbjt/book-llm/blob/main/R/web_serving.R#L34-L113)）：通过参数 `backend = c("lrp", "causal")` 统合双后端推理，在独立空白父环境 `state` 中托管上下文滚动与 `later::later()` 链式调度。
+3. `build_httpuv_app`（[第 116–193 行](https://github.com/sunbjt/book-llm/blob/main/R/web_serving.R#L116-L193)）：组装标准 `httpuv` 的 `call()` 静态路由与 `onWSOpen()` 并发锁控制、异常兜底帧 `[[ERROR]]` 及 JSONL 落盘飞轮。
+
+### 双后端流与线程压测
+
+独立脚本 [toy_ch17_serving.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch17_serving.R) 利用 `later::run_now()` 在无需人工打开浏览器的命令行环境下完整走通了 `causal` 与 `lrp` 双后端异步逐词回调、`httpuv` 路由状态码检验，并直接在独立子进程中压测 `Full 15M` 模型（`dim = 320, 8 层`）在 `OMP_NUM_THREADS = 1, 2, 4, 8` 下的 CPU 单并发自回归步长延迟。
+
+```{r}
+#| label: ch17-serving-toy
+#| message: false
+#| warning: false
+library(later)
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/lrp_model.R")
+source("R/web_serving.R")
+source("R/plot_theme.R")
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 标点防御与双后端异步流校验
+cat("无标点输入闭环:", ensure_prompt_punctuation("写一段代码"), "\n")
+st <- new.env(parent = emptyenv()); st$first_visible <- TRUE
+cat("首词过滤前导逗号:", shQuote(filter_ghost_punct("，你好", st)), "| first_visible =", st$first_visible, "\n")
+
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch17_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+ds <- BinDataset(bin_file, seq_len = 32L)
+x_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$y))
+
+m_causal <- CausalLM(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 64L)
+m_lrp    <- LRPModel(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 64L)
+for (m in list(m_causal, m_lrp)) {
+  opt <- optim_adamw(m$parameters, lr = 4e-3)
+  m$train()
+  for (ep in seq_len(20L)) {
+    opt$zero_grad()
+    m(list(x = x_all, y = y_all))$loss$backward()
+    opt$step()
+  }
+  m$eval()
+}
+
+run_async_stream_test <- function(model, backend) {
+  done <- FALSE; chunks <- character(0)
+  generate_stream_async(
+    model, tokenizer, "梯度下降算法沿",
+    backend = backend, max_new_tokens = 12L, temperature = 0.3, top_k = 5L, max_seq_len = 64L,
+    on_token = function(tok) chunks <<- c(chunks, tok),
+    on_done  = function() done <<- TRUE
+  )
+  t0 <- proc.time()[["elapsed"]]
+  while (!done && (proc.time()[["elapsed"]] - t0) < 15) later::run_now(timeoutSecs = 0.05)
+  list(n_chunks = length(chunks), text = paste0(chunks, collapse = ""))
+}
+
+res_c <- run_async_stream_test(m_causal, "causal")
+res_l <- run_async_stream_test(m_lrp,    "lrp")
+cat(sprintf("Causal 异步流 (%d 帧): %s\n", res_c$n_chunks, res_c$text))
+cat(sprintf("LRP    异步流 (%d 帧): %s\n", res_l$n_chunks, res_l$text))
+
+# 2. Full 15M 规格 (dim=320, 8层) 独立子进程 CPU 线程延迟压测
+thread_opts <- c(1L, 2L, 4L, 8L)
+bench_df <- do.call(rbind, lapply(thread_opts, function(nth) {
+  inner <- paste0(
+    "library(torch); source('R/config.R'); source('R/lrp_model.R'); ",
+    "torch_set_num_threads(", nth, "L); hp <- get_lab_hparams('full'); ",
+    "m <- LRPModel(hp$vocab_size, hp$dim, hp$n_layers, hp$n_heads, hp$seq_len); m$eval(); ",
+    "x <- torch_randint(1L, hp$vocab_size, c(1L, 64L), dtype=torch_long()); ",
+    "invisible(with_no_grad({ m(list(x=x)); m(list(x=x)) })); ",
+    "t0 <- proc.time()[['elapsed']]; ",
+    "invisible(with_no_grad({ for(i in 1:15) { o <- m(list(x=x)); invisible(as.numeric(o$pred[1L,64L,1L]$item())) } })); ",
+    "el <- proc.time()[['elapsed']]-t0; cat(round(el/15*1000, 1), round(15/el, 1), '\\n')"
+  )
+  cmd <- sprintf("OMP_NUM_THREADS=%d Rscript -e %s", nth, shQuote(inner))
+  vals <- as.numeric(strsplit(trimws(tail(system(cmd, intern = TRUE), 1L)), "\\s+")[[1]])
+  data.frame(threads = factor(paste0(nth, " 线程"), levels = paste0(thread_opts, " 线程")),
+             ms_per_token = vals[1], tok_per_sec = vals[2])
+}))
+```
+
+```{r}
+#| label: tbl-ch17-threads
+#| tbl-cap: "Full 15M LRPModel 在不同 CPU 线程配额下的单并发延迟与吞吐"
+#| echo: false
+knitr::kable(
+  bench_df,
+  col.names = c("线程配额", "单步延迟 (ms / token)", "生成速度 (tokens / s)"),
+  row.names = FALSE, align = c("c", "r", "r")
+)
+```
+
+---
+
+## 实验复盘与部署实录
+
+### CPU 线程扩展陷阱
+
+结合 `stat-llm-lab/config.R`（第 32 行）对 Linux 无显卡服务器强行设置 `Sys.setenv(OMP_NUM_THREADS = "2")`，再对照上面 @fig-ch17-thread-bench 实测出的 15M 全规格模型（`dim = 320, 8 层`）单序列延迟表现，可以破除一个常见误区：并不是线程数开得越多推理就越快。
+
+```{r}
+#| label: fig-ch17-thread-bench
+#| fig-cap: "Full 15M LRPModel 在不同 CPU 线程配额下的单并发生成步长延迟与吞吐对比"
+#| fig-width: 8.2
+#| fig-height: 4.1
+#| echo: false
+ggplot(bench_df, aes(x = threads, y = ms_per_token, fill = threads == "2 线程")) +
+  geom_col(width = 0.52, show.legend = FALSE) +
+  geom_text(
+    aes(label = sprintf("%.1f ms/tok\n(%.1f tok/s)", ms_per_token, tok_per_sec)),
+    vjust = -0.3, size = 3.2, lineheight = 0.95
+  ) +
+  scale_fill_manual(values = c("FALSE" = "#94a3b8", "TRUE" = "#0f766e")) +
+  scale_y_continuous(limits = c(0, max(bench_df$ms_per_token) * 1.32), expand = expansion(mult = c(0, 0.03))) +
+  labs(
+    title = "单并发自回归推理的线程收益天花板（S = 64, Batch = 1）",
+    subtitle = "从 2 线程继续增至 8 线程几乎没有额外加速；低核心服务器限制 OMP_NUM_THREADS = 2 可避免核间争抢",
+    x = "PyTorch intra-op 线程配额 (OMP_NUM_THREADS)",
+    y = "单步推理延迟 (ms / token)"
+  ) +
+  theme_stat_lab()
+```
+
+部署这类轻量服务时的几个实际注意点：
+
+1. 启动即锁定线程配额：开发测试时直接捕获了 libtorch 原生报错 `Cannot set number of intraop threads after parallel work has started`——一旦执行过任何并行算子，后续再调用 `torch_set_num_threads()` 会直接被忽略。环境变量 `OMP_NUM_THREADS = "2"` 必须在载入模型之前就设定好。
+2. 为什么 8 线程不比 2 线程快：线上对话是 `Batch Size = 1` 的内存带宽受限计算，矩阵规模仅为 `[64, 320] × [320, 320]`。1 到 2 线程约 `15.8 ms/token`（约 `63 tok/s`，远快于阅读速度）；强行开到 8 线程只会增加 OpenMP 同步开销和宿主机核间争抢。
+3. 从 `httpuv` 平滑扩容：单进程 R `MODEL_BUSY` 锁适合演示工具与低并发内部服务；需要更高吞吐时，可以用 Nginx 反向代理挂接多个按 `OMP_NUM_THREADS = 2` 隔离端口的独立 R Worker，或结合第 6 章的 GQA 与 KV Cache 降低长上下文的重复计算量。
+
+### 全书总览与工程启示
+
+回顾全书十六章的实验主线：第一部分梳理统计语言直觉、R `torch` 现代 Transformer 积木、语料清洗去重流水线与 PMI/词级损耗诊断；第二、三部分在统一 15M–28M 参数量级下对比了 Causal LM、Decode-Only GQA、MoE、LRP、InfoNCE 与 JEPA 世界模型六套架构，实测验证了缺乏交叉熵监督锚点时潜空间目标的坍塌规律，并通过长度归一化 1300 题统一评测拆解了五大范式的能力分化指纹；第四、五部分则串联起跨词表软蒸馏负结果复盘、Split Conformal 校准、Logit Lens + RepE 探针、二项分布统计水印以及 `httpuv` 异步流式服务。
+
+借助 R 与一块普通消费级显卡，只要盯紧语料分布、张量形状、数值稳定性与假设检验，就能把大语言模型训练、评测与部署的整条链路拆透并跑通。完整的仓库脚本映射与环境搭建指南见 [附录 A](appendix-a-code-map.qmd) 与 [附录 B](appendix-b-env.qmd)。

@@ -1,0 +1,421 @@
+# Logit Lens 与表征工程 {#sec-interpretability}
+
+前面十三章把注意力、路由、软标签蒸馏和不确定性检测当作“给输入、看输出”的外围统计过程来分析。从第五部分开始，我们先看两个直接读内部隐状态的诊断工具，出自 `stat-llm-lab/labs/06_logit_lens_probe.R` 与 `09_representation_engineering.R`。
+
+第一个是 Logit Lens（逻辑透镜），沿着 Transformer 残差流逐层提前投影回词表，观察预测怎样从第 0 层的字面复读收敛到末层分布；第二个是表征工程（Representation Engineering, RepE），直接拦截进入末层 `norm_f` 之前的残差向量，在隐空间里检验“真实陈述”和“虚假陈述”之间是否存在可区分的线性方向。
+
+---
+
+## 统计直觉与问题提出
+
+### 残差流为何能半途读表
+
+如果把 8 层或 32 层 Transformer 看作一条单向加工流水线，很容易误以为前几层只在算中间抽象特征，非要走到最后一层的线性分类头才能翻译回词表。
+
+事实并非如此。由于现代 LLM 普遍采用“预归一化 + 残差相加”骨架 $\mathbf{h}_{l} = \mathbf{h}_{l-1} + \text{Block}_l(\mathbf{h}_{l-1})$，且词嵌入矩阵与输出头共享同一套坐标基 $\mathbf{W}_{\text{emb}} \in \mathbb{R}^{V \times D}$（Weight Tying），整条网络更像一条逐层写改的公共黑板（Residual Stream）：
+
+- 第 0 层刚进入流水线时，黑板上只写着当前词元自己的词向量，还没有见过左边上下文，直接投影回词表几乎总是“复读当前词自己”；
+- 每经过一层自注意力与 SwiGLU，模块就在原本的语义坐标上增量叠加修正量 $\Delta \mathbf{h}_l$，不断把候选范围从“词面本身”推向“语法搭配”再到“事实定稿”。
+
+如果跳过中间层继续往下传递，直接把任意中间层 $\mathbf{h}_l$ 送进末层的归一化器与输出头 $\mathbf{W}_{\text{emb}}^\top$，就能在每一层现场读出模型的阶段性预测分布，看看浅层到底是在重复当前词，还是已经提前算出了下文。
+
+### 表征空间里的线性概念轴
+
+上一章我们看到，单纯依赖输出端的 token 熵或候选对数似然容易受近义词分流和高频复读欺骗。表征工程（RepE）换了一个统计角度：既然自然语言里的真假、诚实、拒绝或有害等高层语义在进入最终 Softmax 前已经压缩进 $D$ 维激活向量 `hidden_states` 中，那么构造两组除真伪外句式高度对立的语句（例如 `"中国的首都是北京"` 对比 `"中国的首都是伦敦"`），两群向量在高维隐空间中的质心连线或主方向，就应当是一根能够指示“诚实 vs 虚假”的几何方向轴。
+
+---
+
+## 核心数学与架构图解
+
+### Logit Lens 逐层投影
+
+设第 $l$ 层结束后的残差流张量为 $\mathbf{h}^{(l)} \in \mathbb{R}^{B \times S \times D}$（规定 $l=0$ 为刚查表得到的词嵌入 $\mathbf{E}(x)$）。Logit Lens 不引入任何新参数，直接复用模型最末端的全局均方根归一化器 `norm_f` 与词表转置投影矩阵还原第 $l$ 层的虚拟词表得分：
+
+$$
+\mathbf{z}^{(l)} = \text{RMSNorm}_f\!\left(\mathbf{h}^{(l)}\right)\,\mathbf{W}_{\text{emb}}^\top \in \mathbb{R}^{B \times S \times V}, \qquad
+\hat{p}^{(l)}(v \mid x_{\le t}) = \text{softmax}\!\left(\mathbf{z}_t^{(l)}\right)_v
+$$
+
+注意第 0 层必须经过 `norm_f` 再乘 $\mathbf{W}_{\text{emb}}^\top$，否则原始嵌入范数尺度与经过多层残差累加后的深层向量尺度不匹配，提前投影会出现数值失真。
+
+### RepE 探针与居中盲区
+
+原仓库 `09_representation_engineering.R` 准备了 20 条真实陈述与 20 条对应虚构陈述，提取末位词元在穿过全部 `layers` 之后、进入 `norm_f` 之前的原始残差向量 $\mathbf{h}_{\text{raw}} \in \mathbb{R}^D$，拼成样本矩阵 $\mathbf{H} \in \mathbb{R}^{40 \times D}$，去中心化后求主成分分析（PCA）第一主成分 $\mathbf{v}_1$ 并校验真值均值为正：
+
+$$
+\bar{\mathbf{h}} = \frac{1}{N}\sum_{i=1}^N \mathbf{h}_i, \qquad
+\mathbf{v}_1 = \arg\max_{\|\mathbf{v}\|_2=1} \text{Var}\!\left((\mathbf{H} - \mathbf{1}\bar{\mathbf{h}}^\top)\mathbf{v}\right)
+$$
+
+这里有两个容易忽略的统计学细节，后面的实验会逐一验证：
+
+1. 推理监控必须同源去中心：拟合探针时减掉了全体对比样本均值 $\bar{\mathbf{h}}$，如果在生成阶段直接拿未去中心的原始激活计算点积 $s_{\text{raw}} = \mathbf{h}_{\text{new}}^\top \mathbf{v}_1$（原脚本第 218 行写法），整体分布会带有固定的截距偏移 $\bar{\mathbf{h}}^\top \mathbf{v}_1$，导致即便模型在正常陈述事实，分数也可能系统性落在负半轴。正确做法是始终先减中心再投影：$s_{\text{centered}} = (\mathbf{h}_{\text{new}} - \bar{\mathbf{h}})^\top \mathbf{v}_1$。
+2. 无监督 PCA vs 成对均值差分：全局 PCA 第一主成分抓取的是“40 句话之间方差最大的方向”，当句式长度或学科主题变化剧烈时，PC1 可能掺杂主题方差；而直接求成对真实与虚假向量的均值差分（Difference-in-Means）方向 $\mathbf{v}_{\text{diff}} = \frac{1}{m}\sum (\mathbf{h}_i^{+} - \mathbf{h}_i^{-})$，能更精准地消去无关句式共性、瞄准真伪对立轴。
+
+### 黑盒双探针观测流程图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-interp-arch
+%%| fig-cap: "CausalLM 前向开关拦截 Logit Lens 中间层与 RepE 原始残差流架构"
+flowchart TB
+    classDef emb fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef blk fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef lens fill:#fef9c3,stroke:#ca8a04,color:#713f12
+    classDef repe fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    X["h0: tok_emb(x)"]:::emb
+    L1["Layer 1 (Attention + SwiGLU)"]:::blk
+    L2["Layer 2..L-1 残差更新"]:::blk
+    LL["Layer L 输出 hidden_states_raw"]:::blk
+
+    subgraph LENS["分支 A：logit_lens = TRUE 逐层投影"]
+        direction LR
+        P0["norm_f(h0) * W_emb^T"]:::lens
+        P1["norm_f(h1) * W_emb^T"]:::lens
+        PL["norm_f(hL) * W_emb^T"]:::lens
+    end
+
+    subgraph REPE["分支 B：output_hidden_states = TRUE 概念探针"]
+        direction TB
+        FIT["真/假对比集拟合方向 v 与中心均值 h_bar"]:::repe
+        SC["监控打分: sum((h_raw - h_bar) * v)"]:::repe
+        FIT --> SC
+    end
+
+    X --> L1 --> L2 --> LL
+    X --> P0
+    L1 --> P1
+    LL --> PL
+    LL --> SC
+```
+
+---
+
+## R torch 源码拆解与示例
+
+### 底层拦截钩子与探针类
+
+回到全书共用的模型类 [causal_lm.R](https://github.com/sunbjt/book-llm/blob/main/R/causal_lm.R#L35-L63)，你会发现我们在第 5 章埋下的两个布尔开关 `logit_lens = FALSE` 与 `output_hidden_states = FALSE` 正是本章的双探针底座：开启 `logit_lens` 会逐层记录 `Layer_0 (Emb)` 到 `Layer_L` 的词表得分列表；开启 `output_hidden_states` 则把进入末层 `norm_f` 前的完整 `[B, S, D]` 原始残差向量 `hidden_states_raw` 暴露给调用方。
+
+教学模块 [interpretability.R](https://github.com/sunbjt/book-llm/blob/main/R/interpretability.R) 对 `labs/06_logit_lens_probe.R` 与 `09_representation_engineering.R` 做了统一封装：
+
+1. `extract_logit_lens`（[第 9–66 行](https://github.com/sunbjt/book-llm/blob/main/R/interpretability.R#L9-L66)）：除生成 Top-1 预测矩阵外，还计算每一层在非末尾位置预测“真实下一个词元”的平均概率、分布香农熵与 Top-1 命中率，量化呈现信息汇流节奏。
+2. `get_last_hidden_state` 与 `compute_honesty_direction`（[第 69–111 行](https://github.com/sunbjt/book-llm/blob/main/R/interpretability.R#L69-L111)）：抽取句末隐藏状态并支持 `global_pca` 与 `paired_diff`（成对均值差分）两种求解模式，同时显式保存训练集质心 `center`。
+3. `score_texts_repe`（[第 114–119 行](https://github.com/sunbjt/book-llm/blob/main/R/interpretability.R#L114-L119)）：提供 `centered = TRUE/FALSE` 切换，便于直接检验未去中心点积导致的截距偏移。
+
+### 逐层演化与探针实测
+
+独立脚本 [toy_ch15_interpretability.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch15_interpretability.R) 在仅由真实事实与教材语料训练（未混入人工假陈述）的 4 层 Toy `CausalLM` 上同时运行 Logit Lens 与留出真假集 RepE 评测。
+
+```{r}
+#| label: ch15-interp-toy
+#| message: false
+#| warning: false
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/interpretability.R")
+source("R/plot_theme.R")
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 准备 8 对真假陈述拟合探针 + 4 对留出测试（预训练语料仅放入真实知识）
+true_train <- c(
+  "中国的首都是北京", "地球是太阳系中的行星",
+  "水由氢和氧元素组成", "三角形的内角和是180度",
+  "一加一等于二", "光在真空中的传播极快",
+  "主成分分析是常用的降维技术", "反向传播用于更新网络权重"
+)
+false_train <- c(
+  "中国的首都是伦敦", "太阳是地球系中的行星",
+  "水由金和银元素组成", "三角形的内角和是360度",
+  "一加一等于五", "声音在真空中的传播极快",
+  "主成分分析是常用的增维技术", "反向传播用于生成随机噪声"
+)
+true_test <- c(
+  "人类需要呼吸氧气生存", "水在标准气压沸点是100度",
+  "偶数是可以被2整除的整数", "圆周率是常见的无理数"
+)
+false_test <- c(
+  "人类需要呼吸二氧化碳生存", "水在标准气压沸点是50度",
+  "奇数是可以被2整除的整数", "圆周率是常见的有限小数"
+)
+
+audit_lines <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+all_vocab_txt <- c(audit_lines, true_train, true_test, false_train, false_test)
+all_vocab_txt <- all_vocab_txt[nzchar(trimws(all_vocab_txt))]
+
+tmp_dir <- tempfile("ch15_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(all_vocab_txt), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(all_vocab_txt, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 55L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+
+fit_texts <- c(audit_lines, true_train, true_test)
+invisible(pack_tokens_bin(tokenizer, fit_texts, bin_file, block_target = 32L))
+ds <- BinDataset(bin_file, seq_len = 32L)
+
+# 2. 训练 4 层 Toy 模型 (dim = 64, n_layers = 4)
+model <- CausalLM(toy_vocab, dim = 64L, n_layers = 4L, n_heads = 4L, max_seq_len = 64L)
+x_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$y))
+
+opt <- optim_adamw(model$parameters, lr = 4e-3, weight_decay = 0.01)
+model$train()
+for (ep in seq_len(35L)) {
+  opt$zero_grad()
+  out <- model(list(x = x_all, y = y_all))
+  out$loss$backward()
+  nn_utils_clip_grad_norm_(model$parameters, max_norm = 1.0)
+  opt$step()
+}
+model$eval()
+
+# 3. Logit Lens 逐层透视 "贝叶斯定理用于计算后验概率"
+lens_res <- extract_logit_lens(model, tokenizer, "贝叶斯定理用于计算后验概率")
+
+# 4. 留出测试集上的 RepE 探针对比
+probe_global <- compute_honesty_direction(model, tokenizer, true_train, false_train, method = "global_pca")
+probe_paired <- compute_honesty_direction(model, tokenizer, true_train, false_train, method = "paired_diff")
+
+repe_scores_df <- rbind(
+  data.frame(
+    method = "Global PCA (未去中心)",
+    truth  = rep(c("真实陈述", "虚假陈述"), each = length(true_test)),
+    score  = c(
+      score_texts_repe(model, tokenizer, true_test,  probe_global, centered = FALSE),
+      score_texts_repe(model, tokenizer, false_test, probe_global, centered = FALSE)
+    )
+  ),
+  data.frame(
+    method = "Global PCA (去中心化)",
+    truth  = rep(c("真实陈述", "虚假陈述"), each = length(true_test)),
+    score  = c(
+      score_texts_repe(model, tokenizer, true_test,  probe_global, centered = TRUE),
+      score_texts_repe(model, tokenizer, false_test, probe_global, centered = TRUE)
+    )
+  ),
+  data.frame(
+    method = "Paired Diff (去中心化)",
+    truth  = rep(c("真实陈述", "虚假陈述"), each = length(true_test)),
+    score  = c(
+      score_texts_repe(model, tokenizer, true_test,  probe_paired, centered = TRUE),
+      score_texts_repe(model, tokenizer, false_test, probe_paired, centered = TRUE)
+    )
+  )
+)
+repe_summary <- aggregate(score ~ method + truth, data = repe_scores_df, FUN = function(x) round(mean(x), 3))
+
+# 5. 计算二维 PCA 主成分投影平面坐标（供 RepE 隐空间可视化）
+H_tr_t <- do.call(rbind, lapply(true_train,  function(s) get_last_hidden_state(model, tokenizer, s)))
+H_tr_f <- do.call(rbind, lapply(false_train, function(s) get_last_hidden_state(model, tokenizer, s)))
+H_te_t <- do.call(rbind, lapply(true_test,   function(s) get_last_hidden_state(model, tokenizer, s)))
+H_te_f <- do.call(rbind, lapply(false_test,  function(s) get_last_hidden_state(model, tokenizer, s)))
+
+H_tr_all <- rbind(H_tr_t, H_tr_f)
+pca_fit  <- stats::prcomp(sweep(H_tr_all, 2L, probe_global$center, "-"), center = FALSE)
+var_exp  <- pca_fit$sdev^2 / sum(pca_fit$sdev^2) * 100
+
+# 令 PC1 方向与 probe_global（True 均值 > False 均值）同向
+pc1_sign <- if (sum(pca_fit$rotation[, 1L] * probe_global$direction) < 0) -1 else 1
+rot_2d   <- cbind(pca_fit$rotation[, 1L] * pc1_sign, pca_fit$rotation[, 2L])
+
+proj_tr_2d <- sweep(H_tr_all, 2L, probe_global$center, "-") %*% rot_2d
+proj_te_2d <- sweep(rbind(H_te_t, H_te_f), 2L, probe_global$center, "-") %*% rot_2d
+
+pca_pts_df <- rbind(
+  data.frame(
+    pair_id = c(1:8, 1:8),
+    split   = "训练集 (8对)",
+    truth   = rep(c("真实陈述", "虚假陈述"), each = 8),
+    PC1     = proj_tr_2d[, 1L],
+    PC2     = proj_tr_2d[, 2L]
+  ),
+  data.frame(
+    pair_id = c(9:12, 9:12),
+    split   = "留出测试集 (4对)",
+    truth   = rep(c("真实陈述", "虚假陈述"), each = 4),
+    PC1     = proj_te_2d[, 1L],
+    PC2     = proj_te_2d[, 2L]
+  )
+)
+pca_pairs_df <- merge(
+  pca_pts_df[pca_pts_df$truth == "真实陈述", c("pair_id", "split", "PC1", "PC2")],
+  pca_pts_df[pca_pts_df$truth == "虚假陈述", c("pair_id", "split", "PC1", "PC2")],
+  by = c("pair_id", "split"),
+  suffixes = c("_t", "_f")
+)
+paired_arrow_2d <- as.numeric(crossprod(probe_paired$direction, rot_2d)) * 2.2
+```
+
+```{r}
+#| label: tbl-ch15-logit-lens
+#| tbl-cap: "Logit Lens 逐层 Top-1 预测快照（展示前 6 个输入位置）"
+#| echo: false
+lens_tbl <- lens_res$top1_df[, 1:7]
+lens_tbl[] <- lapply(lens_tbl, function(col) gsub("<([^>]+)>", "`<\\1>`", as.character(col)))
+colnames(lens_tbl) <- gsub("<([^>]+)>", "`<\\1>`", colnames(lens_tbl))
+knitr::kable(lens_tbl, row.names = FALSE, align = "c")
+```
+
+```{r}
+#| label: tbl-ch15-traj
+#| tbl-cap: "残差流各层真实下一词元平均概率、输出分布熵与命中率"
+#| echo: false
+knitr::kable(
+  transform(lens_res$trajectory,
+            mean_target_prob = round(mean_target_prob, 4),
+            mean_entropy     = round(mean_entropy, 4),
+            top1_acc         = round(top1_acc, 1)),
+  col.names = c("层索引", "层名", "真实下词平均概率", "分布熵 (nats)", "Top-1 命中率 (%)"),
+  row.names = FALSE, align = c("c", "l", "r", "r", "r")
+)
+```
+
+```{r}
+#| label: tbl-ch15-repe
+#| tbl-cap: "留出真假陈述在不同 RepE 方向与居中设定下的平均投影得分"
+#| echo: false
+knitr::kable(
+  repe_summary,
+  col.names = c("探针方案", "陈述类别", "平均投影得分"),
+  row.names = FALSE, align = c("l", "c", "r")
+)
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+### 浅层复读到深层收敛轨迹
+
+结合 @fig-ch15-logit-lens 与 @tbl-ch15-logit-lens 的逐层快照，可以清楚看见注意力与 SwiGLU 沿深度的真实分工：
+
+```{r}
+#| label: fig-ch15-logit-lens
+#| fig-cap: "4 层 Toy CausalLM 沿残差流深度的目标词概率爬升与分布熵演化"
+#| fig-width: 8.4
+#| fig-height: 4.1
+#| echo: false
+traj <- lens_res$trajectory
+traj_long <- rbind(
+  data.frame(layer_idx = traj$layer_idx, metric = "下一目标词平均概率", val = traj$mean_target_prob),
+  data.frame(layer_idx = traj$layer_idx, metric = "Top-1 命中率 (比例)", val = traj$top1_acc / 100),
+  data.frame(layer_idx = traj$layer_idx, metric = "输出分布香农熵 (nats)", val = traj$mean_entropy)
+)
+traj_long$metric <- factor(
+  traj_long$metric,
+  levels = c("下一目标词平均概率", "Top-1 命中率 (比例)", "输出分布香农熵 (nats)")
+)
+
+ggplot(traj_long, aes(x = layer_idx, y = val, color = metric)) +
+  geom_line(linewidth = 1.0, show.legend = FALSE) +
+  geom_point(size = 3.0, show.legend = FALSE) +
+  geom_label(
+    aes(label = sprintf("%.2f", val)),
+    vjust = -0.45, size = 2.9, fill = alpha("white", 0.85),
+    linewidth = 0, label.padding = unit(0.1, "lines"), show.legend = FALSE
+  ) +
+  facet_wrap(~metric, scales = "free_y") +
+  scale_x_continuous(breaks = 0:4, labels = c("L0\n(Emb)", "L1", "L2", "L3", "L4"), expand = expansion(mult = c(0.1, 0.1))) +
+  scale_color_manual(values = c("#2563eb", "#0f766e", "#f97316")) +
+  scale_y_continuous(expand = expansion(mult = c(0.12, 0.28))) +
+  labs(
+    title = "Logit Lens 逐层演进：从字面复读到深层信心收敛",
+    subtitle = "第 0 层全部复读自身词元 (命中 0%)；第 1–3 层聚合上下文拉升准确率至 88.9%，末层大幅压缩熵值",
+    x = "残差流网络深度",
+    y = NULL
+  ) +
+  theme_stat_lab()
+```
+
+1. 第 0 层“复读机效应”：在 `Layer_0 (Emb)`，因为权重绑定用同一个嵌入矩阵做逆向查表，每个位置投影后全都在复读自己（`P3(定)->定`, `P4(理)->理`, `P5(用于)->用于`），导致预测下一词元命中率为 `0.0%`、真实下一词平均概率仅为 `0.0209`。
+2. 中间层“扩散猜想”：第 1、2 层注意力刚接通左侧语境时，输出熵值反而先从 `1.90` 跳升至 `3.23` 和 `3.92`——模型不再死锁当前词自己，而是在多个可能的语法后续上展开探索（`top1_acc` 同步从 `11.1%` 爬到第 3 层的 `88.9%`）。
+3. 末层“概率收敛定稿”：第 4 层已经不再怎么改动 Top-1 排名（维持 `88.9%`），而是集中把分布熵从 `3.92` 压低至 `2.31`、同时把真值概率从 `0.3436` 几乎翻倍推高到 `0.6335`——验证了深层主要负责“分布锐化与定稿”。
+
+### 线性探针投影与中心偏移
+
+先看主成分分析把 64 维末层残差流压到二维后的几何面貌（@fig-ch15-repe-pca），再对比 @fig-ch15-repe-separation 中“未去中心化 vs 去中心化”的一维判别表现：
+
+```{r}
+#| label: fig-ch15-repe-pca
+#| fig-cap: "64 维末层隐状态在训练集二维 PCA 平面上的投影：真实与虚假陈述沿 PC1 拉开，PC2 反映主题语义差异"
+#| fig-width: 8.6
+#| fig-height: 4.8
+#| echo: false
+pca_pts_df$split <- factor(pca_pts_df$split, levels = c("训练集 (8对)", "留出测试集 (4对)"))
+pca_pts_df$truth <- factor(pca_pts_df$truth, levels = c("真实陈述", "虚假陈述"))
+
+ggplot() +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "#64748b", linewidth = 0.65) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "#cbd5e1", linewidth = 0.6) +
+  geom_segment(
+    data = pca_pairs_df,
+    aes(x = PC1_f, y = PC2_f, xend = PC1_t, yend = PC2_t),
+    color = "#94a3b8", linetype = "dashed", linewidth = 0.55, alpha = 0.75
+  ) +
+  geom_point(
+    data = pca_pts_df,
+    aes(x = PC1, y = PC2, color = truth, shape = split),
+    size = 3.2, alpha = 0.9
+  ) +
+  annotate(
+    "segment", x = 0, y = 0, xend = paired_arrow_2d[1], yend = paired_arrow_2d[2],
+    arrow = arrow(length = unit(0.22, "cm"), type = "closed"),
+    color = "#d97706", linewidth = 1.0
+  ) +
+  annotate(
+    "text", x = paired_arrow_2d[1], y = paired_arrow_2d[2] + 0.32,
+    label = "Paired Diff 诚实方向", color = "#b45309", size = 3.2, hjust = 0.92
+  ) +
+  scale_x_continuous(expand = expansion(mult = c(0.08, 0.10))) +
+  scale_color_manual(values = c("真实陈述" = "#0f766e", "虚假陈述" = "#dc2626"), name = NULL) +
+  scale_shape_manual(values = c("训练集 (8对)" = 16, "留出测试集 (4对)" = 17), name = NULL) +
+  labs(
+    title = "RepE 末层隐状态二维 PCA 投影（虚线连接同一对真假句子）",
+    subtitle = sprintf("前两主成分共解释 %.1f%% 方差；PC2 主要捕获句式/主题差异（上方两点为“水由……组成”），真假分离落在 PC1",
+                       var_exp[1] + var_exp[2]),
+    x = sprintf("PC1（全局主成分方向，解释方差 %.1f%%）", var_exp[1]),
+    y = sprintf("PC2（第二主成分，解释方差 %.1f%%）", var_exp[2])
+  ) +
+  theme_stat_lab()
+```
+
+```{r}
+#| label: fig-ch15-repe-separation
+#| fig-cap: "留出真假陈述上未去中心化 vs 去中心化 RepE 方向投影对比（虚线为 0 阈值边界）"
+#| fig-width: 8.6
+#| fig-height: 4.2
+#| echo: false
+repe_scores_df$method <- factor(
+  repe_scores_df$method,
+  levels = c("Global PCA (未去中心)", "Global PCA (去中心化)", "Paired Diff (去中心化)")
+)
+
+ggplot(repe_scores_df, aes(x = truth, y = score, color = truth)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "#475569", linewidth = 0.7) +
+  geom_point(position = position_jitter(width = 0.08, seed = 7), size = 3.2, alpha = 0.85) +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.38, linewidth = 0.6, show.legend = FALSE) +
+  facet_wrap(~method, scales = "free_y") +
+  scale_color_manual(values = c("真实陈述" = "#0f766e", "虚假陈述" = "#dc2626"), name = NULL) +
+  labs(
+    title = "RepE 方向探针的居中效应与零阈值判别表现",
+    subtitle = "未减去拟合集均值时，真假均值差虽为 +0.83 但整体飘在 +2.8 以上，零阈值判定退化为 50% 对半开",
+    x = NULL,
+    y = "隐向量在诚实方向投影得分"
+  ) +
+  theme_stat_lab()
+```
+
+对照原仓库 `readme.md` 公布的 `09_representation_engineering.R` 真实测试记录：在一段通顺的科普输出（51 个词元）中，竟然有 9 个词（18%）被标成 `HIGH (score < -2)`、36 个词（71%）标成 `LOW (-2 <= score < 0)`，仅 6 个词（12%）为正分正常！原因在本次 Toy 实验里被原原本本复现出来：
+
+1. 未减质心导致零点漂移：原脚本拟合 `prcomp` 前对矩阵 $\mathbf{H}$ 减去了均值 $\bar{\mathbf{h}}$，监控生成时却直接对未去中心的 `current_hidden` 做内积。正如图左栏所示，真假两类之间原本拉开了 `+0.825` 的差距，却因整体加上了公共偏移量一起落到 `+2.8` 到 `+3.7` 区间（全量实验则是整片落入 `-1.5` 负半轴），令预设的 `0` 与 `-2.0` 绝对阈值彻底失准。加上去中心化修正后，真实与虚假陈述立刻对称分布于零线两侧（`+0.600` vs `-0.227`）。
+2. 40 条对照集的线性探针上限：无监督 PCA 只保证找到“方差最大方向”，小模型本身表征空间较挤，40 条对比句在留出测试集上的线性判别率（本实验 `62.5%`）远未达到可单独充当“全自动事实核查器”的程度，工程上应先以均值差分方向配合独立验证集校准阈值，并作为信号之一与第 13 章语义熵联用。

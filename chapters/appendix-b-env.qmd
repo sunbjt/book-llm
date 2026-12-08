@@ -1,0 +1,21 @@
+# CUDA 与 torch 环境避坑 {#sec-env-setup}
+
+本附录整理复现全书代码与原仓库训练流程时涉及的 R 与系统级依赖清单，以及从开发、微调到上线过程中最常遇到的数值溢出、正则编码与线程冲突排查要点。
+
+## 核心依赖清单
+
+1. R 与底层深度学习库：建议 `R >= 4.5`，搭配 R `torch`（书中当前实测环境为 `torch 0.17.0`；原仓库 `readme.md` 标注最低基于 `0.7.0` 起步，Linux GPU 训练需匹配对应 CUDA 12.8 版本的 libtorch 后端，具体安装步骤见 [R torch 安装指南](https://bjt.name/posts/r-torch-env)）以及高阶训练封装包 `luz`。
+2. 语料、分词与数据管道：`tokenizers.bpe`、`textreuse`、`igraph`、`data.table`、`R6`、`jsonlite`、`coro`、`arrow`（第 12 章软标签蒸馏读盘）。
+3. Web 服务与可视化：`httpuv`、`later`、`ggplot2`、`ragg`（保障中文绘图字体渲染清晰）。
+4. 第 12 章教师推理侧可选 Python 依赖：`torch`、`transformers`、`pyarrow`、`youtokentome`（与 R 端 `tokenizers.bpe` 同源，用于跨词表字节/字符对齐）。
+
+## 常见异常排查清单
+
+| 报错或异常现象 | 所在环节 | 根因与处置办法 |
+|---|---|---|
+| FP16 训练损失突然变成 `NaN` | 第 2 章 `RMSNorm` 混合精度 | 半精度最大有限值为 `65504`，平方超过 `255.9^2` 即上溢为 `Inf`。归一化求平方和前必须先 `$to(dtype = torch_float32())`，算完再转回原始精度。 |
+| 正则报 `\x{4e00}` `code point value ... too large` | 第 3、4 章 PCRE 匹配 | 纯 ASCII 子词从 `bpe_decode()` 返回后未带 UTF-8 编码标志，PCRE 默认按单字节解析宽码点区间。正则模式开头加 `(*UTF)` 即可。 |
+| `textreuse::tokenize_ngrams` 漏掉中文近重复 | 第 3 章去重 | 该函数默认先按空白切分词再组 n-gram，未分词中文整段被当作 1 个词返回空向量。中文场景改用字符级滑动窗口 `make_char_shingles()`。 |
+| `Cannot set number of intraop threads after parallel work has started` | 第 16 章 CPU 服务 | libtorch 启动并行计算后即锁定线程池，不可运行时修改线程数。必须在加载模型与首次前向前在环境变量设 `OMP_NUM_THREADS=2` 或调用 `torch_set_num_threads()`。 |
+| `quarto preview` 直接打开 `file://` 页面交互失灵 | 第 1 章文档预览 | Quarto 1.10 默认按 ES Module (`type="module"`) 加载脚本，浏览器会以 CORS 拦截本地 `file://` 请求。请通过 `quarto preview` 或本地 HTTP 服务预览 `_book/`。 |
+| RStudio / 终端中 Mermaid 或 Typst PDF 无法编译 | 全书多格式输出 | 无头 Chromium 被沙箱拦截时会影响 Mermaid 转 SVG 与 Typst 输出；本地无外网沙箱外执行或 HTML 默认端内 JS 渲染不受影响。 |

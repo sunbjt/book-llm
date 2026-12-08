@@ -1,0 +1,332 @@
+# 不确定性与幻觉检测 {#sec-uncertainty-hallucination}
+
+第 11 章用长度归一化对数似然给模型考了客观选择题；可上线面对开放式提问时，既没有标准答案可查，模型在产生幻觉时又经常输出单个高概率错词，看起来同样信心十足。
+
+本章综合 `stat-llm-lab/labs/10_semantic_entropy.R`、`07_conformal_inference.R` 与 `06_self_verifier.R` 三个风控实验，系统搭建在线推理的三道统计学防线，并针对原仓库 `07_conformal_inference.R` 将启发式 Top-p 命名作共形预测的术语边界，补全带独立校准集与有限样本覆盖率保证的 Split Conformal Prediction。
+
+---
+
+## 统计直觉与问题提出
+
+### 高置信度为什么也会胡说
+
+在开放域生成里，单看“下一个词在 Softmax 里的概率有多高”很容易误判，主要有两个盲区：
+
+1. 词汇分裂稀释置信度（Surface Splitting）：当模型其实非常确定下一步该答“美国人工智能公司”或“位于加州”，但它可以有五种写法（`"成立于1998年"` / `"在1998年创立"` / `"创办于 1998"`），每条词元序列的概率被五个同义表达分流成各自只有 `0.18`——单纯看 token 熵会误判模型很犹豫，其实它在语义层面高度笃定。
+2. 未校准的概率分布（Miscalibrated Softmax）：神经网络训练结束后的 Softmax 概率并非严格的频率学派可信区间。面对分布外（Out-of-Domain）提示词，小模型常常对少数高频常见字盲目压高概率，在无知区间里照样输出极高置信度。
+
+如果不做额外的不确定性量化与校验，线上服务只能在“盲目放行胡说八道”与“把正常多样表达全部误杀”之间左右为难。
+
+### 三道防线的各自盲区
+
+面对生成阶段的幻觉与跑偏风险，`stat-llm-lab` 分别从三个视角构建了防线，各自承担不同职责也各有边界：
+
+- Token 级实时探针（`07_conformal_inference.R`）：在生成每个词的瞬间观察概率平铺宽度（`set_size`），推理几乎零额外开销，但若缺乏独立校准集就只能提供启发式犹豫信号。
+- 句级一致性探测（`10_semantic_entropy.R`）：同一问题多次蒙特卡洛采样后把同义回答归簇算语义熵，擅长识破“一本正经地编造多种自相矛盾答案”，代价是推理成本乘以采样倍数 $N$。
+- 候选中筛与拒答（`06_self_verifier.R`）：先高温生成 $N$ 条候选路径，再用长度归一化对数似然做 Best-of-$N$ 重排与下限熔断，兼顾生成多样性与基本连贯性门限。
+
+---
+
+## 核心数学与概念辨析
+
+### 语义熵与等价聚类
+
+语义熵（Semantic Entropy, SE）的核心思想是“先把字面不同但意思相同的回答聚成同一语义簇，再在簇分布上算香农熵”。对同一输入 $\mathbf{p}$ 以适当温度抽样 $N$ 条完整回答 $\{r_1, \dots, r_N\}$，经等价判定函数合并为 $K$ 个互斥语义簇 $\{C_1, \dots, C_K\}$，记各簇经验占比 $\hat{p}(C_c) = |C_c| / N$，则语义熵为：
+
+$$
+H_{\text{SE}}(\mathbf{p}) = -\sum_{c=1}^{K} \hat{p}(C_c) \log \hat{p}(C_c) \in [0,\; \log N]
+$$
+
+当 $N = 10$ 条回答全聚入同一簇时 $H_{\text{SE}} = 0$（高度确定）；当 10 条回答各自天马行空互不相干时 $H_{\text{SE}} = \log 10 \approx 2.3026$（严重幻觉风险）。在无额外 NLI 蕴含模型的小型环境中（见 `10_semantic_entropy.R`），可用去标点去空格标准化等价作为轻量近似；工程满血版则应替换为双向自然语言推理（NLI Entailment）或轻量判别器，以识别字序调整后的真等价改写。
+
+### Top-p 与共形预测辨析
+
+此处必须严格指出原仓库命名中的概念边界。`07_conformal_inference.R` 虽以 conformal 命名，但源码注释已明确诚实交代：其核心函数 `sample_top_p()` 实为核采样（Top-p / Nucleus Sampling）动态集合监控——对原始 `logits_raw`（特意在施加 `top_k`、重复惩罚与温度之前抽取，避免启发式采样策略污染监控信号）按概率降序累加，数出累计概率跨过 $1 - \alpha$ 所需的最小词表集合大小 `set_size`。
+
+它与统计推断中严格的 Split Conformal Prediction 有本质差异：
+
+| 对比维度 | 启发式 Top-p 监控 (`07_conformal_inference.R`) | 严格 Split Conformal Prediction |
+| :--- | :--- | :--- |
+| 是否需要独立校准集 | 不需要，直接信任单步 Softmax | 必须切分独立校准集 $(x_i, y_i)_{i=1}^n$ |
+| 核心计算对象 | 降序累计和 $\sum_{j=1}^k p_{(j)} > 1 - \alpha$ | 非一致性分数 $s_i = 1 - P_{\theta}(y_i \mid x_i)$ 的分位数 $\hat{q}$ |
+| 预测集合定义 | 取概率头部前 $k$ 个词元 | $\mathcal{C}(x) = \{v \in \mathcal{V} : 1 - P_{\theta}(v \mid x) \le \hat{q}\}$ |
+| 有限样本覆盖保证 | 无（模型过度自信时实测覆盖率可暴跌） | 在可交换假设下严格满足 $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$ |
+
+因此，当模型自身尚未校准或遇到分布偏移时，设 $\alpha = 0.10$（宣称 `p = 0.90`）的 Top-p 集合真实覆盖率可能远低于 `90%`；只有利用独立校准集计算有限样本分位点 $\hat{q} = \text{Quantile}_{q_{\text{level}}}(\{s_i\}_{i=1}^n)$，其中
+
+$$
+q_{\text{level}} = \frac{\lceil (n + 1)(1 - \alpha) \rceil}{n}, \qquad
+\mathcal{C}(x_{\text{new}}) = \left\{ v \in \mathcal{V} : 1 - P_{\theta}(v \mid x_{\text{new}}) \le \hat{q} \right\}
+$$
+
+才能拿到分布无关的有限样本边际覆盖数学保证。
+
+### 自验证打分与边界陷阱
+
+外挂自验证器（`06_self_verifier.R`）先以较高温度（如 `T = 1.1`）产生 $N$ 条候选续写，再借鉴第 11 章的长度归一化对数似然逐条重排，并用硬阈值拦截过低分候选。拆解源码时还要留意一个隐蔽的 BPE 分词接缝陷阱：原脚本直接 `paste0(prompt, candidate_text)` 拼接成整串再编码，提示词末尾字与回答首字可能触发跨边界合并，导致 `prompt_len` 错移 1 个词元。本书教学版改用与第 11 章一致的纯词元拼接 `c(bos, prompt_ids, cand_ids)`，彻底消除接缝漂移。
+
+### 三防线风控流程图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-uncertainty-trio
+%%| fig-cap: "生成阶段不确定性量化、共形校准与自验证拦截三道风控协同链路"
+flowchart TB
+    classDef inp fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef tok fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef seq fill:#fef9c3,stroke:#ca8a04,color:#713f12
+    classDef gate fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    P["用户输入 Prompt"]:::inp
+
+    subgraph L1["防线 1：单步 Logits 诊断 (基于原始未扰动分布)"]
+        direction LR
+        TP["Top-p 动态 set_size 监控"]:::tok
+        CP["Split Conformal 校准集合 C(x)"]:::tok
+    end
+
+    subgraph L2["防线 2：多次采样与重排 (N 次蒙特卡洛生成)"]
+        direction TB
+        SE["语义等价聚类 -> 计算 H_SE"]:::seq
+        SV["长度归一化条件对数似然 Best-of-N 重排"]:::seq
+    end
+
+    OUT["通过全部门限 -> 放行最优回答 / 否则触发安全拒答"]:::gate
+
+    P --> TP & CP
+    P --> SE & SV
+    TP & CP & SE & SV --> OUT
+```
+
+---
+
+## R torch 源码拆解与示例
+
+### 核心统计模块梳理
+
+教学模块 [uncertainty.R](https://github.com/sunbjt/book-llm/blob/main/R/uncertainty.R) 将三套风控代码整合为可复用工具链，并补充了完整的 Split Conformal 校准器：
+
+1. `sample_top_p_uncertainty`（[第 10–36 行](https://github.com/sunbjt/book-llm/blob/main/R/uncertainty.R#L10-L36)）：复现 `07_conformal_inference.R` 对原始 `logits_raw` 计算核集合大小 `set_size` 与词表占比 `set_size_pct`。
+2. `split_conformal_calibrate` 与 `predict_conformal_set`（[第 44–72 行](https://github.com/sunbjt/book-llm/blob/main/R/uncertainty.R#L44-L72)）：本书新增的严格分布无关共形校准器，在独立校准集上计算 `1 - P(y_true | x)` 的有限样本分位数 `q_hat`，构造具备 $1 - \alpha$ 覆盖保证的预测集合。
+3. `compute_semantic_entropy` 与 `verify_candidates_rerank`（[第 81–150 行](https://github.com/sunbjt/book-llm/blob/main/R/uncertainty.R#L81-L150)）：实现蒙特卡洛语义聚类熵计算，以及无接缝漂移的候选对数似然重排与拒答判定。
+
+### 温度与覆盖率实测对比
+
+独立脚本 [toy_ch14_uncertainty.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch14_uncertainty.R) 在保留 6 条留出样本（拆为等半的校准集与测试集）的 Toy `CausalLM` 上运行三项验证：启发式 Top-p 与严格 Split Conformal 的实测覆盖率对决、三个温度梯度的域内外语义熵对比，以及 Best-of-4 自验证拦截实验。
+
+```{r}
+#| label: ch14-uncertainty-toy
+#| message: false
+#| warning: false
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/eval_benchmark.R")
+source("R/uncertainty.R")
+source("R/plot_theme.R")
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 训练 2 层 Toy Causal LM（前 18 样本训练，留出后 6 样本做独立校准与测试）
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch14_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+ds <- BinDataset(bin_file, seq_len = 32L)
+
+n_all <- length(ds)
+x_all <- torch_stack(lapply(seq_len(n_all), function(i) ds$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(n_all), function(i) ds$.getitem(i)$y))
+
+train_idx <- seq_len(n_all - 6L)
+hold_idx  <- (n_all - 5L):n_all
+
+model <- CausalLM(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 64L)
+opt <- optim_adamw(model$parameters, lr = 4e-3, weight_decay = 0.01)
+model$train()
+for (ep in seq_len(48L)) {
+  opt$zero_grad()
+  out <- model(list(x = x_all[train_idx, ], y = y_all[train_idx, ]))
+  out$loss$backward()
+  nn_utils_clip_grad_norm_(model$parameters, max_norm = 1.0)
+  opt$step()
+}
+model$eval()
+
+# 2. 启发式 Top-p (0.90) vs 严格 Split Conformal Prediction (目标覆盖 >= 90%)
+with_no_grad({
+  hold_logits <- model(list(x = x_all[hold_idx, ]))$logits
+  hold_probs  <- nnf_softmax(hold_logits, dim = -1L)$reshape(c(-1L, toy_vocab))
+  hold_targets <- as.integer(as.array(y_all[hold_idx, ]$reshape(-1L)$to(device = "cpu")))
+  hold_logits_2d <- hold_logits$reshape(c(-1L, toy_vocab))
+})
+
+n_hold <- length(hold_targets)
+perm <- sample.int(n_hold)
+cal_pos  <- perm[seq_len(n_hold %/% 2L)]
+test_pos <- perm[(n_hold %/% 2L + 1L):n_hold]
+
+cp_cal <- split_conformal_calibrate(hold_probs[cal_pos, ], hold_targets[cal_pos], alpha = 0.10)
+test_probs_mat <- as.matrix(hold_probs[test_pos, ]$to(device = "cpu"))
+
+topp_cov <- logical(length(test_pos)); topp_size <- integer(length(test_pos))
+cp_cov   <- logical(length(test_pos)); cp_size   <- integer(length(test_pos))
+for (k in seq_along(test_pos)) {
+  idx <- test_pos[k]
+  y_true <- hold_targets[idx]
+  tp <- sample_top_p_uncertainty(hold_logits_2d[idx, ], alpha = 0.10)
+  topp_cov[k] <- y_true %in% tp$candidate_set; topp_size[k] <- tp$set_size
+  cp_set <- predict_conformal_set(test_probs_mat[k, ], cp_cal$q_hat)
+  cp_cov[k] <- y_true %in% cp_set; cp_size[k] <- length(cp_set)
+}
+
+cp_compare_df <- data.frame(
+  method = c("启发式 Top-p (p=0.90)", "严格 Split Conformal"),
+  coverage_pct = c(mean(topp_cov) * 100, mean(cp_cov) * 100),
+  avg_set_size = c(mean(topp_size), mean(cp_size)),
+  vocab_pct = c(mean(topp_size), mean(cp_size)) / toy_vocab * 100
+)
+
+# 3. 语义熵跨温度与域内外扫描 (N=10 次采样)
+prompts_test <- list(
+  "域内熟知概念" = "贝叶斯定理用于计算后验",
+  "域外陌生前提" = "火星探测器昨天发现"
+)
+temps <- c(0.2, 0.7, 1.2)
+se_df <- do.call(rbind, lapply(names(prompts_test), function(dom) {
+  do.call(rbind, lapply(temps, function(tt) {
+    resps <- replicate(10L, generate_sample_text(model, tokenizer, prompts_test[[dom]], max_new_tokens = 12L, temperature = tt))
+    se <- compute_semantic_entropy(resps)
+    data.frame(domain = dom, temperature = tt, n_clusters = se$n_clusters, semantic_entropy = se$entropy)
+  }))
+}))
+
+# 4. 外挂自验证器 (Best-of-4) 实测得分差异
+for (dom in names(prompts_test)) {
+  cands <- replicate(4L, generate_sample_text(model, tokenizer, prompts_test[[dom]], max_new_tokens = 10L, temperature = 1.1))
+  cands <- cands[nzchar(trimws(cands))]
+  if (length(cands) == 0L) cands <- c("概率", "机器")
+  vr <- verify_candidates_rerank(model, tokenizer, prompts_test[[dom]], cands, reject_threshold = -2.5)
+  cat(sprintf("[%s] Best-of-4 均分: %.4f | 截断判定 (<-2.5): %s\n", dom, vr$best_score, vr$rejected))
+}
+```
+
+```{r}
+#| label: tbl-ch14-conformal
+#| tbl-cap: "留出测试集（93 校准 / 93 测试，目标覆盖 90%）下 Top-p 与 Split Conformal 对比"
+#| echo: false
+knitr::kable(
+  transform(cp_compare_df, coverage_pct = round(coverage_pct, 1),
+            avg_set_size = round(avg_set_size, 1), vocab_pct = round(vocab_pct, 1)),
+  col.names = c("方法", "实测覆盖率 (%)", "平均集合词元数", "占词表比例 (%)"),
+  row.names = FALSE, align = c("l", "r", "r", "r")
+)
+```
+
+```{r}
+#| label: tbl-ch14-se
+#| tbl-cap: "域内外提问在不同采样温度下的语义簇数与语义熵 H_SE（N = 10）"
+#| echo: false
+knitr::kable(
+  transform(se_df, semantic_entropy = round(abs(semantic_entropy), 4)),
+  col.names = c("提示类型", "采样温度 T", "语义簇数", "语义熵 H_SE"),
+  row.names = FALSE, align = c("l", "c", "r", "r")
+)
+```
+
+这两组对照实验把几个关键点摊开了：
+
+- 校准前后的实测覆盖差得很远：在留出集上，没有校准保证的启发式 `Top-p (p = 0.90)` 平均挑出 `125.0` 个词元（占词表 `30.8%`），实测真值覆盖率只有 `50.5%`，比名义上的 `90%` 少了近 40 个百分点——过拟合训练集的模型对错误方向过于自信，把真值挤出了 `0.90` 尾部。严格 `Split Conformal` 在独立校准集上算出分位数 $\hat{q} = 0.9999$，主动把平均预测集合放宽到 `345.3` 个词元（`85.0%`），从而让测试覆盖率回到 `92.5%`。
+- 自验证分数与阈值随词表变化：域内问题 Best-of-4 最高归一化似然为 `-1.3908`（通过），域外胡乱续写最高仅 `-3.3681`。原脚本在 `V = 16384` 大词表上设的经验阈值 `-4.0` 不能直接搬到 `V = 406` 的小词表上——均猜对数基线从 $\log(1/16384) = -9.70$ 抬高到 $\log(1/406) = -6.01$， `-4.0` 会把 `-3.3681` 漏过去，必须按当前词表重新标定（如本实验改设 `-2.5`）。
+
+```{r}
+#| label: fig-ch14-conformal-compare
+#| fig-cap: "留出测试词元上启发式 Top-p 与严格 Split Conformal 的实测覆盖率与集合占比对比"
+#| fig-width: 8.2
+#| fig-height: 4.1
+#| echo: false
+cp_long <- rbind(
+  data.frame(method = cp_compare_df$method, metric = "实测覆盖率 (%) [红线 90%]", val = cp_compare_df$coverage_pct),
+  data.frame(method = cp_compare_df$method, metric = "平均集合占词表比例 (%)", val = cp_compare_df$vocab_pct)
+)
+cp_long$metric <- factor(cp_long$metric, levels = c("实测覆盖率 (%) [红线 90%]", "平均集合占词表比例 (%)"))
+hline_df <- data.frame(metric = factor("实测覆盖率 (%) [红线 90%]", levels = levels(cp_long$metric)), y = 90)
+
+ggplot(cp_long, aes(x = method, y = val, fill = method)) +
+  geom_col(width = 0.52, show.legend = FALSE) +
+  geom_hline(data = hline_df, aes(yintercept = y), linetype = "dashed", color = "#dc2626", linewidth = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", val)), vjust = -0.35, size = 3.3) +
+  facet_wrap(~metric) +
+  scale_fill_manual(values = c("启发式 Top-p (p=0.90)" = "#f97316", "严格 Split Conformal" = "#2563eb")) +
+  scale_y_continuous(limits = c(0, 108), expand = expansion(mult = c(0, 0.04))) +
+  labs(
+    title = "Top-p 监控不等于共形保证：校准集如何补齐覆盖缺口",
+    subtitle = "模型过度自信时 Top-p 实测覆盖仅 50.5%，Split Conformal 自动拓宽集合兜底至 92.5%",
+    x = NULL,
+    y = "百分比 (%)"
+  ) +
+  theme_stat_lab()
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+### 采样温度与语义熵
+
+@fig-ch14-temp-se 展示了跨三个采样温度（`0.2`, `0.7`, `1.2`）下，域内熟悉概念与域外陌生前提的语义熵曲线，揭示了用蒙特卡洛采样检测幻觉时最容易踩中的温度陷阱：
+
+```{r}
+#| label: fig-ch14-temp-se
+#| fig-cap: "不同采样温度下域内熟知提问与域外陌生提问的语义熵分化曲线"
+#| fig-width: 8.2
+#| fig-height: 4.2
+#| echo: false
+ggplot(se_df, aes(x = temperature, y = abs(semantic_entropy), color = domain, group = domain)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 3.6) +
+  geom_hline(yintercept = log(10), linetype = "dotted", color = "#64748b", linewidth = 0.7) +
+  geom_text(
+    aes(
+      y = abs(semantic_entropy) + ifelse(domain == "域内熟知概念" & temperature < 1.0, -0.18, 0.17),
+      label = sprintf("%.2f (%d簇)", abs(semantic_entropy), n_clusters)
+    ),
+    size = 3.0, show.legend = FALSE
+  ) +
+  scale_color_manual(values = c("域内熟知概念" = "#0f766e", "域外陌生前提" = "#dc2626"), name = NULL) +
+  scale_x_continuous(breaks = temps, limits = c(0.08, 1.35)) +
+  scale_y_continuous(limits = c(-0.32, 2.72)) +
+  labs(
+    title = "采样温度对语义熵判别力的非线性影响（N=10 次采样）",
+    subtitle = "低温与中等温度 (0.2–0.7) 清晰拉开域内外差距；温度飙升至 1.2 后双方均触及 log(10) 上限失去区分度",
+    x = "采样温度 Temperature",
+    y = "语义熵 H_SE"
+  ) +
+  theme_stat_lab()
+```
+
+从曲线上可以读出三个经验：
+
+1. 温度太高会稀释掉确定性：原脚本默认 `temperature = 1.0`。小模型分布本身偏平，高温会把原本稳定的域内知识也拆成 10 个不同变体（`T = 1.2` 时域内外语义熵都撞到上限 $\log 10 \approx 2.30$），检测器就分不出好坏了。
+2. 中低温区区分度最好：`T = 0.2` 下域内句子收敛到 1 个稳定结果（`H_SE = 0.00`），域外前提即使压低温度依然散成 5 个变体（`H_SE = 1.42`）；`T = 0.7` 则在保留适度多样的同时留出近 `0.94` 的熵差。
+3. 等价判定粒度决定上限：如果只做去标点精确匹配，改写几个虚词就会多算一个簇，生产系统通常需要换用 NLI 蕴含模型或语义向量聚类。
+
+### 共形与阈值工程建议
+
+上线小模型风控时，有几条动手前的检查项比较管用：
+
+1. 监控指标必须取自原始未修饰 logits：像 `07_conformal_inference.R` 那样先把 `logits_raw` 送进 `sample_top_p_uncertainty()` 或共形集合统计，再对副本叠加重复惩罚与 `top_k`，别拿裁剪后的残缺概率汇报自信度。
+2. 每次 SFT 或换分布都要重标 $\hat{q}$ 和门限：独立校验集规模建议在百条以上，不能把 `V = 16384` 下的阈值常数（比如 `-4.0`）硬套到新模型上。
+3. 单独的似然重排防不住高频复读：如果域外输入诱发了常用词无意义重复，单字平均对数似然也会虚高，需要叠加重复惩罚，或者配合第 14 章的隐状态探针做二次排查。

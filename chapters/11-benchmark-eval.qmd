@@ -1,0 +1,448 @@
+# 无偏评测与架构大比拼 {#sec-benchmark-eval}
+
+从第 5 章到第 10 章，我们陆续拆解了六套围绕 15M–28M 参数规模的预训练架构：标准 `Causal LM`、面向推理显存与原生循环加速的 `Decode-Only (GQA)`、稀疏混合专家 `MoE`、潜在空间残差预测 `LRP`、对比学习 `InfoNCE` 以及世界模型 `JEPA VQ`。
+
+进入后半程工程深化之前，我们需要把前面搭好的五套已完成全量训练的主力架构拉到同一张考卷上做一次公平体检。本章提炼自 `stat-llm-lab/labs/08_benchmark.R` 与 `labs/files/benchmark_1300_v2.jsonl`，依次拆解三件事：1300 题中文诊断数据集是怎么构成的、如何消除小模型四选一评测中的短选项偏置并兼容异构输出接口，以及五大范式在这 26 个认知维度上的真实战绩。
+
+## 数据集与评测难题
+
+### 为何比较 Loss 不够
+
+第二、三部分五套主力架构训练阶段优化的目标函数各不相同：`Causal LM`、`MoE` 与 `LRP` 虽都算交叉熵，但参数规模与输出归一化方式不同；`Contrastive (InfoNCE)` 是温度缩放对比损失与 50% CE 的加权；`JEPA VQ` 更是包含了在线 MSE、码本量化、VICReg 正则与 20% CE 锚点五项损失的复合体。
+
+只盯着训练 Loss 曲线无法判断哪种架构真正学到了推理、记忆与抗干扰能力。要给出客观结论，必须引入一套与模型内部损失函数解耦、全中文、且对 15M–28M 小底座也有区分度的统一下游评测集。
+
+### 1300 题测评集构成
+
+`stat-llm-lab` 在 `labs/files/benchmark_1300_v2.jsonl` 中构建了一套包含 `1300` 道全中文四选一题目的评测集（随机猜测期望基准为 `25.00%`；原仓库 `readme.md` 概览表所列 9 大类整型配额之和为 `1250`，实际落盘文件共有 `1300` 条完整样本）。整套题库覆盖 9 个一级大类与 26 个细分认知维度，针对小模型诊断做了两层命题设计：
+
+1. 程序化可控认知探针：针对语言理解、逻辑演绎、数学计算、模式规律、工作记忆、对抗鲁棒与指令遵循七个大类，通过结构化模板批量生成题干与四个精准干扰选项，每题附带 `template_id`、`difficulty`（`1–4` 级）与 `reasoning_depth`（推理跳数 `1–4`），便于定位模型在几步推理处开始失效。
+2. 学科与常识客观选择题：在 `knowledge` 与 `machine_learning` 两大知识类目中收录紧凑的四选一单选，直接检验第 3 章双路合成语料训练后的知识留存。
+
+每条样本以标准 JSONL 行记录 10 个字段：`id`、`category`、`subcategory`、`difficulty`、`split`、`template_id`、`reasoning_depth`、`question`、`choices`（4 个候选字符串）与 `answer`（0 起始整数索引 `0–3`）。
+
+| 一级大类 | 下辖子维度 | 能力侧重 |
+| :--- | :--- | :--- |
+| `language`（语言理解） | 歧义消解、指代消解、蕴含判断、阅读理解、语义关系 | 词义辨析与上下文实体追踪 |
+| `reasoning`（逻辑推理） | 条件逻辑、约束满足、排序顺序、三段论 | 形式演绎与多条件冲突排除 |
+| `math`（数学推理） | 算术运算、多步推理、新颖规则、序列预测、应用题 | 符号计算与题干数量关系建模 |
+| `pattern`（模式识别） | 类比推理、数字规律、符号规律 | 序列外推与结构同构映射 |
+| `memory`（记忆召回） | 事实回忆、关系回忆、反向回忆 | 上下文变量赋值追踪与逆序检索 |
+| `adversarial`（对抗鲁棒性） | 干扰项识别 | 抵御冗余混淆条件与伪线索干扰 |
+| `instruction`（指令遵循） | 指令攻击、格式遵循、选择筛选 | 拒绝越界提示并按约束筛除候选项 |
+| `knowledge`（知识记忆） | 常识知识 | 通用百科事实（如作家作品归属） |
+| `machine_learning`（机器学习） | 机器学习知识 | 算法原理、正则化与模型复杂度判别 |
+
+结合随书抽取的 14 道跨类别真题子集（[ch13_toy_benchmark.jsonl](https://github.com/sunbjt/book-llm/blob/main/data-sample/ch13_toy_benchmark.jsonl)），可以直观看到典型题型设计：
+
+- `coreference_00003`（`language / coreference`，难度 `1`）：题干“小刘和小郑去了动物园，他们玩得很开心。问：‘他们’指的是谁？”，选项 `["小郑", "小刘", "小刘和小郑", "无法确定"]`（`answer = 2`）。
+- `syllogism_00001`（`reasoning / syllogism`，深度 `2`）：题干“所有A都是C。所有C都是B。以下哪项必然成立？”，考察三段论传递闭包 `"所有A都是B"`（`answer = 1`）。
+- `relational_recall_00001`（`memory / relational_recall`，深度 `3`）：题干“已知 A=2，B=5，C=2。那么 (A + B) × C 等于多少？”，同时考察变量绑定与运算优先级（`answer = 3`，即 `"14"`）。
+- `machine_learning_00096`（`machine_learning / machine_learning`）：辨析 L1 稀疏性与 L2 平滑性权重差异（`answer = 1`）。
+
+### 自由生成与长度偏置
+
+给 15M 小模型考选择题时，第一道陷阱是评测方式本身会把结果量歪：
+
+1. 自由生成评测失效：若把题干与 `A/B/C/D` 选项拼起来让模型生成字母，未经海量指令对齐的 15M 模型往往只顾着顺着题干续写而不输出单个字母，或者答出同义改写而非原选项文本，导致“看懂了题却因格式被判零分”。因此必须改用条件对数似然打分：把题干与四个选项文本分别拼接，比较模型延续哪一个候选更顺畅。
+2. 未归一化的短选项偏置：根据语言模型链式法则，长度为 $C$ 个词元的选项概率是 $C$ 项小于 `1` 的条件概率连乘（对数空间即 $C$ 个负数相加）。只要单个词元概率不等于 `1.0`，选项越长被多乘进的负数惩罚项就越多。例如 `coreference_00003` 中残缺选项 `"小刘"` 仅 2 个词元，而正确答案 `"小刘和小郑"` 有 5 个词元；若不除以长度直接求和，2 项负数相加（如 `-7.014`）会轻易压倒 5 项负数相加（`-16.630`），系统性误选残缺短答案。
+
+---
+
+## 无偏打分数学与源码
+
+### 长度归一化与三路路由
+
+设题干经无包裹编码得到长度 $P$ 的前缀序列 $\mathbf{p} = (\text{BOS}, x_1, \dots, x_{P-1})$，第 $m$ 个候选答案编码为长度 $C$ 的词元序列 $\mathbf{c} = (y_1, \dots, y_C)$。将二者拼接为总长度 $N = P + C$ 的输入做一次前向传播，把对数似然除以选项词元数 $C$（即几何平均对数概率）：
+
+$$
+\text{Score}(\mathbf{c} \mid \mathbf{p})
+= \frac{1}{C} \sum_{t=1}^{C} \log P_{\theta}\!\left(y_t \mid \mathbf{p},\, y_1, \dots, y_{t-1}\right)
+$$
+
+最终选出 $\arg\max_{m \in \{1..4\}} \text{Score}(\mathbf{c}_m \mid \mathbf{p})$ 作为模型作答。按词元数平均后，不同字数的候选都在“每词元平均惊喜度”同一尺度下公平竞争。
+
+同时，`evaluate_single_choice()` 用 `output_type` 将三大类异构模型前向输出统一投回 `[1, N, V]` 词表对数空间：
+
+1. 标准自回归路径（`output_type = "logits"`，对应 `Causal LM` 与 `MoE`）：前向直接返回 `out$logits`。
+2. 残差预测路径（`output_type = "pred"`，对应 `LRP` 与 `JEPA VQ`）：取末层预测向量 `out$pred`，乘共享词嵌入转置 `tok_emb$weight$t()` 映射回词表 logits。
+3. 对比学习路径（`output_type = "contrastive"`，对应 `TokenLatentModel`）：对 `predictor(h)` 与 `tok_emb$weight` 同时执行 L2 归一化，计算余弦相似度并除以可学习温度 `model$temperature`。
+
+注意 R 1-based 张量切片的位置对齐细节：前 $P$ 位为题干，第 $P + 1$ 到第 $N$ 位为选项，位置 $P$ 的输出预测第 $P + 1$ 个词元 $y_1$，位置 $P + C - 1$ 预测末词元 $y_C$，因此提取片段必须精确写成 `log_probs_2d$narrow(dim = 1L, start = P, length = C)`。
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-eval-scoring-flow
+%%| fig-cap: "兼容三大类异构模型架构的长度归一化四选一评测引擎数据流"
+%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 22, 'padding': 8}}}%%
+flowchart TB
+    classDef inp fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef route fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef score fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    Q["拼接 [BOS, prompt_tokens (P), choice_tokens (C)] -> [1, N]"]:::inp
+
+    subgraph B["按架构路由还原词表 Logits"]
+        direction LR
+        R1["logits: Causal LM / MoE -> out$logits"]:::route
+        R2["pred: LRP / JEPA -> pred %*% W_emb^T"]:::route
+        R3["contrastive: L2 Norm 余弦 / temp"]:::route
+    end
+
+    S1["nnf_log_softmax -> narrow(start=P, len=C) + gather -> sum / C 取 argmax"]:::score
+
+    Q --> R1 & R2 & R3 --> S1
+```
+
+### 核心模块与样本审计
+
+教学模块 [eval_benchmark.R](https://github.com/sunbjt/book-llm/blob/main/R/eval_benchmark.R) 将原脚本 `08_benchmark.R` 抽离为四个接口：`encode_raw_bpe`（[第 10–14 行](https://github.com/sunbjt/book-llm/blob/main/R/eval_benchmark.R#L10-L14)）只做标点隔离不套 `BOS/EOS`；`evaluate_single_choice`（[第 25–71 行](https://github.com/sunbjt/book-llm/blob/main/R/eval_benchmark.R#L25-L71)）实现三路切换与 `normalize_length` 开关；`evaluate_question_detail` 与 `evaluate_benchmark_ablation`（[第 85–134 行](https://github.com/sunbjt/book-llm/blob/main/R/eval_benchmark.R#L85-L134)）输出候选长度与前后得分明细。
+
+下面结合独立脚本 [toy_ch11_benchmark.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch11_benchmark.R) 与 14 题随书真题子集，一次性完成“数据集大类与长度跨度审计 + 15 轮 Toy `CausalLM` 长度偏置消融 + 三路架构接口校验”：
+
+```{r}
+#| label: ch11-eval-toy
+#| message: false
+#| warning: false
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/lrp_model.R")
+source("R/contrastive_model.R")
+source("R/eval_benchmark.R")
+source("R/plot_theme.R")
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 读取 14 题真题样本并审计各大类难度与选项长度跨度
+ds <- jsonlite::stream_in(file("data-sample/ch13_toy_benchmark.jsonl"), verbose = FALSE)
+audit_df <- do.call(rbind, lapply(seq_len(nrow(ds)), function(i) {
+  ch <- ds$choices[[i]]
+  ch_len <- nchar(ch)
+  data.frame(
+    id = ds$id[i], category = ds$category[i], difficulty = ds$difficulty[i],
+    depth = ds$reasoning_depth[i], q_chars = nchar(ds$question[i]),
+    min_c_chars = min(ch_len), max_c_chars = max(ch_len), stringsAsFactors = FALSE
+  )
+}))
+cat_summary <- aggregate(cbind(q_chars, min_c_chars, max_c_chars, difficulty, depth) ~ category,
+                         data = audit_df, FUN = function(x) round(mean(x), 1))
+cat_counts <- as.data.frame(table(category = audit_df$category), stringsAsFactors = FALSE)
+names(cat_counts)[2] <- "n_questions"
+cat_table <- merge(cat_counts, cat_summary, by = "category", sort = TRUE)
+
+# 2. 构建覆盖评测题干与选项的 Toy BPE 与 2 层 Causal LM
+audit_lines <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+mcq_lines <- unlist(lapply(seq_len(nrow(ds)), function(i) paste0(ds$question[i], unlist(ds$choices[[i]]))))
+all_texts <- c(audit_lines, mcq_lines)
+all_texts <- all_texts[nzchar(trimws(all_texts))]
+
+tmp_dir <- tempfile("ch11_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_eval.bin")
+
+writeLines(isolate_punct_spaces(all_texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(all_texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 60L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, all_texts, bin_file, block_target = 64L))
+ds_bin <- BinDataset(bin_file, seq_len = 64L)
+
+m_causal <- CausalLM(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 128L)
+x_all <- torch_stack(lapply(seq_len(length(ds_bin)), function(i) ds_bin$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(length(ds_bin)), function(i) ds_bin$.getitem(i)$y))
+
+opt <- optim_adamw(m_causal$parameters, lr = 4e-3, weight_decay = 0.01)
+m_causal$train()
+for (ep in seq_len(15L)) {
+  opt$zero_grad()
+  out <- m_causal(list(x = x_all, y = y_all))
+  out$loss$backward()
+  nn_utils_clip_grad_norm_(m_causal$parameters, max_norm = 1.0)
+  opt$step()
+}
+m_causal$eval()
+
+# 3. 长度偏置翻转与三路模型接口校验
+q_demo <- ds$question[2]
+ch_demo <- unlist(ds$choices[[2]])
+det_demo <- evaluate_question_detail(m_causal, tokenizer, q_demo, ch_demo, "logits")
+
+ab_res <- evaluate_benchmark_ablation(m_causal, tokenizer, "data-sample/ch13_toy_benchmark.jsonl", "logits")
+cat(sprintf(
+  "未归一化平均选中长度: %.2f Token (答对 %d/%d) | 长度归一化平均选中长度: %.2f Token (答对 %d/%d)\n",
+  mean(ab_res$pick_raw_len), sum(ab_res$correct_raw), nrow(ab_res),
+  mean(ab_res$pick_norm_len), sum(ab_res$correct_norm), nrow(ab_res)
+))
+
+m_lrp <- LRPModel(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 128L)
+m_con <- TokenLatentModel(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 128L)
+m_lrp$eval(); m_con$eval()
+cat("Contrastive 对齐打分示例:", round(evaluate_choices(m_con, tokenizer, q_demo, ch_demo, "contrastive"), 3), "\n")
+```
+
+```{r}
+#| label: tbl-ch11-dataset-audit
+#| tbl-cap: "随书 14 题跨类评测子集的题干与选项字符长度审计（ch13_toy_benchmark.jsonl）"
+#| echo: false
+knitr::kable(
+  cat_table,
+  col.names = c("一级大类", "样本数", "题干均长(字)", "最短选项均值", "最长选项均值", "平均难度", "平均推理深度"),
+  row.names = FALSE, align = c("l", "r", "r", "r", "r", "r", "r")
+)
+```
+
+```{r}
+#| label: tbl-ch11-length-demo
+#| tbl-cap: "coreference_00003 各候选选项在归一化前后的打分明细"
+#| echo: false
+knitr::kable(
+  det_demo,
+  col.names = c("编号", "选项内容", "Token 数 C", "未归一化总分", "长度归一化均分"),
+  row.names = FALSE, align = c("c", "l", "r", "r", "r")
+)
+```
+
+从 @tbl-ch11-dataset-audit 和 @tbl-ch11-length-demo 可以清楚看到题目长度跨度带来的冲击：`machine_learning` 类目的最长选项均值高达 `20.0` 字（单题 `machine_learning_00098` 选项甚至横跨 `5` 到 `40` 字）；而在 `coreference_00003` 中，残缺短选项 `"小刘"` 仅 2 个 Token，未归一化总分 `-7.014` 轻易压倒 5 个 Token 的正确答案 `"小刘和小郑"`（`-16.630`）。一旦除以长度 $C$，正确答案的均分 `-3.326` 立刻反超 `"小刘"`（`-3.507`）。@fig-ch11-length-bias 画出了两种尺度下的排序翻转。
+
+```{r}
+#| label: fig-ch11-length-bias
+#| fig-cap: "coreference_00003 各选项在未归一化总对数似然与长度归一化均分下的排名翻转"
+#| fig-width: 8.4
+#| fig-height: 4.0
+#| echo: false
+plot_len_df <- rbind(
+  data.frame(
+    choice_lbl = paste0(det_demo$choice, " (", det_demo$n_tokens, " tok)"),
+    metric = "未归一化总和 (sum logP)",
+    score = det_demo$raw_loglik,
+    is_winner = det_demo$raw_loglik == max(det_demo$raw_loglik)
+  ),
+  data.frame(
+    choice_lbl = paste0(det_demo$choice, " (", det_demo$n_tokens, " tok)"),
+    metric = "长度归一化均分 (1/C sum logP)",
+    score = det_demo$norm_loglik,
+    is_winner = det_demo$norm_loglik == max(det_demo$norm_loglik)
+  )
+)
+plot_len_df$metric <- factor(
+  plot_len_df$metric,
+  levels = c("未归一化总和 (sum logP)", "长度归一化均分 (1/C sum logP)")
+)
+plot_len_df$choice_lbl <- factor(
+  plot_len_df$choice_lbl,
+  levels = rev(paste0(det_demo$choice, " (", det_demo$n_tokens, " tok)"))
+)
+
+ggplot(plot_len_df, aes(x = score, y = choice_lbl, fill = is_winner)) +
+  geom_col(width = 0.56, show.legend = FALSE) +
+  geom_text(
+    aes(label = sprintf("%.3f%s", score, ifelse(is_winner, " [选中]", ""))),
+    hjust = 1.08, color = "#1f2937", size = 3.0
+  ) +
+  facet_wrap(~metric, scales = "free_x") +
+  scale_fill_manual(values = c("FALSE" = "#94a3b8", "TRUE" = "#2563eb")) +
+  scale_x_continuous(expand = expansion(mult = c(0.42, 0.04))) +
+  labs(
+    title = "选项长度偏置消融：短选项如何靠少扣分赢得总分",
+    subtitle = "左图短选项 '小刘' (2 tok) 因累加项少总分排第一；右图除以长度后真值 '小刘和小郑' (5 tok) 居首",
+    x = "对数似然得分（越接近 0 越好）",
+    y = NULL
+  ) +
+  theme_stat_lab()
+```
+
+---
+
+## 实验复盘与五强总评
+
+搭建好统一的 1300 题无偏评测引擎后，我们把 `stat-llm-lab` 在 `benchmark_1300_v2.jsonl` 上完成全量训练的五大主力架构成绩单并排检视（第 6 章的 `decode_only` GQA 结构为 `14.18 M` 参数，聚焦显存压缩与原生循环工程验证，未列入下面这组统一架构基准榜）：
+
+### 五大范式综合战绩
+
+| 模型分支 | 章节 | 总参数 / 可训练参数 | 核心设计思想 | 1300 题总准确率 |
+| :--- | :--- | :--- | :--- | :--- |
+| `moe` (MoE Causal LM) | 第 7 章 | `27.95 M` / `27.95 M` | Top-2 路由 4 专家 + 负载均衡损失 | `30.46%` (`396/1300`) |
+| `contrastive` (InfoNCE) | 第 9 章 | `15.59 M` / `15.59 M` | 温度缩放对称对比学习 + 混合 CE | `30.23%` (`393/1300`) |
+| `causal_lm` (Baseline) | 第 5 章 | `15.08 M` / `15.08 M` | 标准自回归 next-token CE 基线 | `29.54%` (`384/1300`) |
+| `latent_residual` (LRP) | 第 8 章 | `15.28 M` / `15.28 M` | 零初始化微扰增量修正末层表征 | `28.31%` (`368/1300`) |
+| `world_model` (JEPA VQ) | 第 10 章 | `26.43 M` / `16.59 M` | EMA 双塔 + 4096 码本 + VICReg + 20% CE | `27.92%` (`363/1300`) |
+
+表面上看，五者的总准确率全都咬死在 `27.92%` 到 `30.46%` 之间，似乎差距不足 2.6 个百分点。但只要按 26 个认知维度把成绩单撕开来看，截然不同的结构分工立刻浮出水面。
+
+### 认知分化与二十六维全景
+
+先看 @fig-ch11-arch-matrix 中 8 个最具区分度的认知维度热力图，再用 @fig-ch11-26subcat-dumbbell 一次性展开全部 26 项细分维度的极值分布与冠军落点：
+
+```{r}
+#| label: fig-ch11-arch-matrix
+#| fig-cap: "五大基准架构在 8 项代表性认知维度上的准确率分化对比"
+#| fig-width: 9.0
+#| fig-height: 5.0
+#| echo: false
+bench_df <- data.frame(
+  dimension = rep(
+    c("条件逻辑", "约束满足", "指代消解", "歧义消解", "干扰项识别", "指令攻击", "常识知识", "阅读理解"),
+    each = 5
+  ),
+  model = rep(
+    c("Causal LM", "MoE", "LRP", "Contrastive", "JEPA VQ"),
+    times = 8
+  ),
+  acc = c(
+    2.0, 6.0, 2.0, 20.0, 2.0,
+    22.0, 20.0, 26.0, 20.0, 42.0,
+    40.0, 55.0, 27.5, 32.5, 30.0,
+    32.5, 42.5, 27.5, 42.5, 30.0,
+    28.0, 32.0, 40.0, 36.0, 20.0,
+    38.0, 34.0, 48.0, 36.0, 30.0,
+    38.0, 34.0, 44.0, 36.0, 39.0,
+    40.0, 37.5, 32.5, 32.5, 37.5
+  )
+)
+
+bench_df$dimension <- factor(
+  bench_df$dimension,
+  levels = rev(c("条件逻辑", "约束满足", "指代消解", "歧义消解", "干扰项识别", "指令攻击", "常识知识", "阅读理解"))
+)
+bench_df$model <- factor(
+  bench_df$model,
+  levels = c("MoE", "Contrastive", "Causal LM", "LRP", "JEPA VQ")
+)
+
+ggplot(bench_df, aes(x = model, y = dimension, fill = acc)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", acc)),
+    size = 3.2,
+    color = ifelse(bench_df$acc >= 38, "white", "#1f2937")
+  ) +
+  scale_fill_gradient(
+    low = "#f8fafc", high = "#0f766e", limits = c(0, 60), name = "准确率 (%)",
+    guide = guide_colorbar(barwidth = 12, barheight = 0.7)
+  ) +
+  labs(
+    title = "1300 题统一评测集：五大架构代表性认知维度指纹",
+    subtitle = "总分相差不到 2.6 个百分点，但单项维度最大分化达 27.5 个百分点",
+    x = "预训练架构",
+    y = NULL
+  ) +
+  theme_stat_lab() +
+  theme(panel.grid = element_blank())
+```
+
+```{r}
+#| label: fig-ch11-26subcat-dumbbell
+#| fig-cap: "1300 题基准测试五大架构在全部 26 个认知子维度上的实测准确率分布"
+#| fig-width: 9.2
+#| fig-height: 7.4
+#| echo: false
+subcat_wide <- data.frame(
+  subcategory = c(
+    "歧义消解", "类比推理", "算术运算", "条件逻辑", "约束满足", "指代消解",
+    "干扰项识别", "蕴含判断", "事实回忆", "格式遵循", "常识知识", "指令攻击",
+    "机器学习知识", "多步推理", "新颖规则", "数字规律", "排序顺序", "阅读理解",
+    "关系回忆", "反向回忆", "选择筛选", "语义关系", "序列预测", "三段论",
+    "符号规律", "应用题"
+  ),
+  Causal = c(32.5, 26.0, 20.0, 2.0, 22.0, 40.0, 28.0, 40.0, 22.0, 16.0, 38.0, 38.0,
+             35.0, 30.0, 33.3, 20.0, 20.0, 40.0, 26.0, 24.0, 26.0, 27.5, 25.0, 40.0, 62.0, 26.0),
+  JEPA = c(30.0, 24.0, 22.5, 2.0, 42.0, 30.0, 20.0, 35.0, 18.0, 30.0, 39.0, 30.0,
+           29.0, 27.5, 23.3, 30.0, 16.0, 37.5, 24.0, 16.0, 28.0, 20.0, 35.0, 28.0, 62.0, 16.0),
+  LRP = c(27.5, 28.0, 27.5, 2.0, 26.0, 27.5, 40.0, 30.0, 18.0, 14.0, 44.0, 48.0,
+          30.0, 27.5, 30.0, 24.0, 22.0, 32.5, 22.0, 20.0, 22.0, 7.5, 27.5, 38.0, 58.0, 22.0),
+  MoE = c(42.5, 18.0, 30.0, 6.0, 20.0, 55.0, 32.0, 30.0, 24.0, 20.0, 34.0, 34.0,
+          34.0, 32.5, 30.0, 22.0, 24.0, 37.5, 32.0, 16.0, 32.0, 25.0, 27.5, 42.0, 70.0, 22.0),
+  Contrastive = c(42.5, 24.0, 22.5, 20.0, 20.0, 32.5, 36.0, 32.5, 18.0, 10.0, 36.0, 36.0,
+                  28.0, 27.5, 30.0, 20.0, 32.0, 32.5, 18.0, 18.0, 42.0, 20.0, 20.0, 60.0, 66.0, 36.0)
+)
+
+sub_long <- reshape(
+  subcat_wide,
+  varying = c("Causal", "JEPA", "LRP", "MoE", "Contrastive"),
+  v.names = "acc",
+  timevar = "model",
+  times = c("Causal LM (29.54%)", "JEPA VQ (27.92%)", "LRP (28.31%)", "MoE (30.46%)", "Contrastive (30.23%)"),
+  direction = "long"
+)
+
+sub_stats <- aggregate(acc ~ subcategory, data = sub_long, FUN = function(x) c(min = min(x), max = max(x), mean = mean(x)))
+sub_stats <- do.call(data.frame, sub_stats)
+names(sub_stats) <- c("subcategory", "min_acc", "max_acc", "mean_acc")
+ord_levels <- sub_stats$subcategory[order(sub_stats$mean_acc)]
+
+sub_long <- merge(sub_long, sub_stats, by = "subcategory")
+sub_long$is_max <- sub_long$acc == sub_long$max_acc
+sub_long$subcategory <- factor(sub_long$subcategory, levels = ord_levels)
+sub_stats$subcategory <- factor(sub_stats$subcategory, levels = ord_levels)
+
+champ_labels <- aggregate(acc ~ subcategory, data = sub_long[sub_long$is_max, ], FUN = max)
+
+ggplot(sub_long, aes(y = subcategory)) +
+  geom_vline(xintercept = 25, linetype = "dashed", color = "#94a3b8", linewidth = 0.6) +
+  geom_segment(
+    data = sub_stats,
+    aes(y = subcategory, yend = subcategory, x = min_acc, xend = max_acc),
+    color = "#e2e8f0", linewidth = 2.6, lineend = "round", inherit.aes = FALSE
+  ) +
+  geom_point(aes(x = acc, color = model), size = 2.8, alpha = 0.88) +
+  geom_point(
+    data = sub_long[sub_long$is_max, ],
+    aes(x = acc, color = model),
+    size = 4.2, shape = 21, stroke = 1.2, fill = "white"
+  ) +
+  geom_text(
+    data = champ_labels,
+    aes(x = acc, y = subcategory, label = sprintf("%.1f%%", acc)),
+    hjust = -0.32, size = 2.8, color = "#334155", inherit.aes = FALSE
+  ) +
+  scale_x_continuous(limits = c(0, 80), breaks = seq(0, 75, by = 25), labels = function(x) paste0(x, "%")) +
+  scale_color_brewer(palette = "Set1", name = NULL) +
+  labs(
+    title = "1300 题二十六维度能力全景图（虚线为 25% 四选一随机基线）",
+    subtitle = "光圈标注每维最高得分；符号规律最高达 70%，而条件逻辑仅对比学习突出达到 20%",
+    x = "准确率 (%)",
+    y = NULL
+  ) +
+  theme_stat_lab(base_size = 11) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    legend.position = "bottom",
+    legend.text = element_text(size = 8.5)
+  ) +
+  guides(color = guide_legend(nrow = 2))
+```
+
+合并观察热力图与 26 维全景哑铃图，可以归纳出四条规律：
+
+1. 随机线上下两极分化剧烈：所有 15M–28M 小模型在形式规律与局部模式题（“符号规律” `58%–70%`、“三段论”最高 `60%`、“指代消解”最高 `55%`）远超 `25%` 基线；但在高阶逆向检索或稀疏推理维度（“条件逻辑”除 Contrastive 外全员 `2%–6%`，“反向回忆”最高仅 `24%`）依然接近随机线。
+2. `MoE` 与 `Contrastive` 总分领跑但各有所长：`MoE` 凭借稀疏路由和双倍总参数在“指代消解”（`55.0%`）和总分（`30.46%`）居首；`Contrastive` 在几乎不增参数（`15.59 M`）的前提下靠批内负样本推力把“三段论”（`60.0%`）、“选择筛选”（`42.0%`）和“条件逻辑”（`20.0%`）同时拉高，总分 `30.23%` 排第二。
+3. 潜空间目标的“偏科与代价”：`JEPA VQ` 靠 4096 离散码本拿到“约束满足”（`42.0%`）与“格式遵循”（`30.0%`）第一，但在“干扰项识别”（`20.0%`）与“应用题”（`16.0%`）垫底；`LRP` 稳居“指令攻击”（`48.0%`）、“常识知识”（`44.0%`）和“干扰项识别”（`40.0%`）榜首，同时在“语义关系”仅拿 `7.5%`。
+4. 小参数下的实操选型清单：先跑通高质量合成语料与标准 `Causal LM` 基线（阅读理解 `40.0%` 最高且最稳）；在 15M 预算下追求逻辑判别优先考虑外挂 InfoNCE 分支，偏重抗提示词干扰与平滑对话输出选择 `LRP`，偏重格式约束考虑 `JEPA VQ`，显存与推理速度受限则用第 6 章的 `GQALM` 配 KV Cache。
+
+### 评测引擎局限与边界
+
+即便修正了选项长度偏置，这一评测框架在工程实践中仍有三条已知边界：
+
+- 先验频率偏差（Surface Prior Bias）：模型对候选项给出更高似然时，可能混入了该短语本身在预训练语料里的无条件先验频次；若要进一步剥离语言频率干扰，需引入点互信息校准（PMI Calibration），改比 $\log P(c \mid p) - \log P(c \mid \text{Null})$。
+- 选项互换稳健性：本引擎将每个选项单独拼到题干后打分，避开了 `A/B/C/D` 顺序位置偏置，但若题干含“以上都是”等强关联句式，仍需辅以选项文本交叉洗牌核验。
+- 与开放生成一致性脱节：高条件似然不自动等于开放对话里零复读、零幻觉的采样稳定度，因此下一部分除了检验知识蒸馏效果，还将专门用语义熵与共形预测校准生成阶段的不确定性。
+
+::: {.callout-note}
+## 迈向第四部分：蒸馏与不确定性
+至此，前十一章完成了从语料工程、六套底座结构到 1300 题统一评测的闭环对比。从第 12 章开始，全书进入第四部分“蒸馏与不确定性”：先复盘跨词表软标签蒸馏给 15M 模型带来的真实收益与负结果教训，再转入开放式生成场景的语义熵、Split Conformal 校准与自验证防线。
+:::
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/eval_benchmark.R` | 三路接口兼容、`narrow` 切片对齐与长度归一化评测器 | `labs/08_benchmark.R` |
+| `data-sample/ch13_toy_benchmark.jsonl` | 从全量 1300 题抽取的 14 道跨类别真题样本 | `labs/files/benchmark_1300_v2.jsonl` |
+| `scripts/toy_ch11_benchmark.R` | 第 11 章数据集长度审计与长度偏置消融脚本 | — |

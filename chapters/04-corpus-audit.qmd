@@ -1,0 +1,271 @@
+# 语料审计与词级诊断 {#sec-corpus-audit}
+
+第 3 章把杂乱文本处理成了干净、无重复且对齐的二进制 Token 流。不过清洗和去重只算“止损”——保证模型不学坏，却回答不了“该学的知识到底够不够”。在 `stat-llm-lab` 的多轮迭代中，改动网络结构带来的提升往往有限，真正让小模型跨过基本可用门槛的，主要是本章要讲的两套诊断工具：训练前的语料完备度审计（PMI）与训练后的词级错误分析（Token-level Loss Probe）。
+
+## 统计直觉与问题提出
+
+### 为何不能只看词频
+
+假设我们在训练前想盘点一份 800 MB 语料里到底覆盖了哪些实实在在的实体和概念。如果直接统计二元词对（Bigram）的原始共现频次 $N_{xy}$，结果几乎一定会被“的是”“我们在”“一种”“可以通过”这类高频虚词搭配霸榜。
+
+虚词搭配出现次数虽多，却因为每个字自身原本的出场率极高，凑在一起并不代表稳固的特定概念；相反，像“配方奶粉”“钛合金”“美国总统拜登”这类专业或新闻实体，哪怕在整份语料中只出现了七八十次，只要左词一出现、右词几乎必定紧随其后，就说明它们在语义上是紧密绑定的整体。
+
+如果训练前不把这类“高绑定度、低出现频次”的实体揪出来，就会产生两个直接后果：
+
+1. 模型存在隐蔽的知识盲区：训练集总体 Loss 看起来降得很漂亮，但一旦用户询问时政人物或特定细分领域常识，模型就会因为曝光次数太少而开始胡编乱造；
+2. 错失定向补全语料的依据：没有量化清单，你就不知道该去补充哪一类维基词条或合成样本，只能盲目扩大语料总体积。
+
+### 平均 Loss 的盲区
+
+同样地，模型训完之后，打印一个 `Train Loss = 2.45` 的全局标量平均值也极具欺骗性。均值会把成千上万个简单虚词（Loss 接近 0.1）和少数极难预测词元（Loss 飙到 8.0 以上）混在一起抹平。
+
+如果我们把 `nnf_cross_entropy(..., reduction = "none")` 的逐词元损失保留下来，就能看到究竟是哪一类 Token 在持续拖垮模型——例如长串的外国音译人名（“文森特·威廉·梵高”）、生僻专业缩写，或者被 BPE 切碎的异常符号。一旦定位到这些高误差靶点，就能反向指导第 3 章的过滤规则与语料补全，形成数据工程的闭环。
+
+## 核心数学与架构图解
+
+### 点互信息 PMI 含义
+
+设语料经 BPE 分词后的有效总词元数为 $N_{\text{total}}$。对于任意相邻出现的两个词元 $(x, y)$，记它们各自独立出现的边际频次为 $N_x, N_y$，相邻共现频次为 $N_{xy}$，则其经验边际概率与联合概率估计为：
+
+$$
+P(x) = \frac{N_x}{N_{\text{total}}}, \qquad P(y) = \frac{N_y}{N_{\text{total}}}, \qquad P(x, y) = \frac{N_{xy}}{N_{\text{total}}}
+$$
+
+点互信息（Pointwise Mutual Information, PMI）度量的是“两词相邻共现的概率”相对于“彼此统计独立假设下的期望概率”的对数比值：
+
+$$
+\text{PMI}(x, y) = \log_2 \frac{P(x, y)}{P(x)P(y)} = \log_2 \frac{N_{xy} \cdot N_{\text{total}}}{N_x \cdot N_y}
+$$
+
+从统计检验的直觉来看，这张二维象限图把所有搭配分成了四类：
+
+- 高 $N_{xy}$ + 低 PMI：高频虚词搭子（例如“的”和“是”），出现多只是因为各自热度太高，本身并不构成紧耦合概念；
+- 高 $N_{xy}$ + 高 PMI：核心成熟领域概念（例如大量合成后的“梯度下降”“贝叶斯”），语料已充分覆盖；
+- 低 $N_{xy}$ + 高 PMI：高绑定度的潜在实体盲区（例如原仓库检出的“鲍威尔”仅 71 次、“配方奶粉”仅 67 次、“美国总统拜登”仅 80 次），说明该主题语料严重偏少，需要人工决定补充还是剔除；
+- 低 $N_{xy}$ + 低 PMI：偶发随机邻接，直接被最小共现门槛过滤。
+
+### 词级交叉熵拆解
+
+设第 $t$ 个目标位置词表输出的未归一化得分为 $\mathbf{z}_t \in \mathbb{R}^V$，真实下一词元为 $y_t$。普通训练流程会对整个序列和批次求平均，而诊断探针保留每个位置的样本损失：
+
+$$
+\ell_t = -\log \frac{\exp(z_{t, y_t})}{\sum_{v=1}^{V} \exp(z_{t, v})}
+$$
+
+随后按词元编号 $v$ 聚合其在验证集上出现的总次数 $n_v$、平均损失 $\bar{\ell}_v$ 与标准差 $s_v$。筛选“出现频次 $n_v$ 不低、但平均损失 $\bar{\ell}_v$ 极高”的词元，就能精准捕捉模型学不会的硬骨头。
+
+### 审计与诊断闭环流程
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-audit-loop
+%%| fig-cap: "训练前 PMI 完备度审计与训练后词级错误诊断的数据闭环"
+flowchart LR
+  TOK["BPE 分词序列"] --> PMI["1. 训练前 PMI 审计<br/>统计 Nx, Ny, Nxy 与 PMI"]
+  PMI --> GAP["识别低频高 PMI 实体<br/>判断领域覆盖盲区"]
+  GAP -. "定向补充合成语料" .-> TOK
+
+  TOK --> TRAIN["模型预训练"]
+  TRAIN --> PROBE["2. 训练后词级探针<br/>reduction = 'none' 逐词算 Loss"]
+  PROBE --> BAD["汇总高频高 Loss 靶点<br/>如外文长译名 · 异常切分"]
+  BAD -. "反哺第 3 章清洗规则或补全前置解释" .-> TOK
+
+  classDef data fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef stat fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef warn fill:#fee2e2,stroke:#dc2626,stroke-width:1.4px,color:#0f172a;
+
+  class TOK,TRAIN data
+  class PMI,PROBE stat
+  class GAP,BAD warn
+```
+
+---
+
+## R 源码拆解与示例
+
+本章核心函数封装在 `R/corpus_audit.R`（对应原仓库 `token_quality/loss_probe.R` 及 `readme.md` 第四章分析脚本），独立可运行验证脚本见 `scripts/toy_ch04_corpus_audit.R`。
+
+### PMI 实体审计实战
+
+在 `compute_bigram_pmi()` 中有两处关键工程细节：
+
+1. 严禁跨文档拼接计算 Bigram：必须在每篇文档内部构造相邻词对 `(ids[-n], ids[-1])` 再合并，否则上一篇末尾词和下一篇开头词会被误算成虚假搭配；
+2. 过滤空白与特殊标记：排除 `<PAD>`、`<UNK>`、`<BOS>`、`<EOS>` 以及纯标点、空白前缀词元，避免标点黏连污染实体排名。
+
+下面基于包含 30 条中文语句的示例语料 `data-sample/ch04_audit_corpus.txt`（内含密集机器学习术语，以及少量“美国总统拜登”“配方奶粉”“钛合金”和长音译人名），实时运行 PMI 审计并绘制频次-PMI 分布图：
+
+```{r}
+#| label: ch04-pmi-run
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/corpus_audit.R")
+
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch04_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+target_vocab <- uniq_chars + 20L
+
+tokenizer <- BPETokenizer$new(
+  corpus_file = corpus_txt,
+  model_file = bpe_file,
+  vocab_size = target_vocab
+)
+
+id_list <- lapply(texts, tokenizer$encode)
+pmi_dt <- compute_bigram_pmi(
+  id_list,
+  decode_fn = function(id) tokenizer$decode(id),
+  ignore_ids = c(tokenizer$pad_idx, tokenizer$unk_idx, tokenizer$bos_idx, tokenizer$eos_idx),
+  min_cooccur = 2L
+)
+
+pmi_top12 <- head(pmi_dt[, .(实体搭配 = entity, 左词频 = Nx, 右词频 = Ny, 共现 = Nxy, PMI = round(pmi, 2))], 12)
+```
+
+```{r}
+#| label: tbl-ch04-pmi
+#| tbl-cap: "Toy 语料共现二元实体 PMI 排名前 12 位"
+#| echo: false
+knitr::kable(pmi_top12, align = c("l", "r", "r", "r", "r"))
+```
+
+把 PMI 排名前 15 的二元词对按绑定强度（PMI）与共现频次 $N_{xy}$ 绘成棒棒糖图，就能直观看出哪些“高频搭配”其实不如低频实体绑定紧密：
+
+```{r}
+#| label: fig-ch04-pmi-scatter
+#| fig-cap: "示例语料 PMI 前 15 位二元搭配（红色为仅共现 2 次的低频强绑定实体）"
+source("R/plot_theme.R")
+
+pmi_plot <- head(copy(pmi_dt), 15)
+pmi_plot[, group := ifelse(Nxy <= 2L, "低频强绑定 (Nxy=2)", "较高频共现 (Nxy>=3)")]
+pmi_plot[, entity_label := paste0(entity, "  (Nx=", Nx, ", Ny=", Ny, ")")]
+pmi_plot[, entity_label := factor(entity_label, levels = rev(entity_label))]
+
+ggplot(pmi_plot, aes(x = entity_label, y = pmi, color = group)) +
+  geom_segment(aes(xend = entity_label, y = 0, yend = pmi), linewidth = 0.8, alpha = 0.7) +
+  geom_point(size = 3.2) +
+  geom_text(aes(label = sprintf("%.2f", pmi)), hjust = -0.35, size = 3.2, show.legend = FALSE) +
+  coord_flip(ylim = c(0, max(pmi_plot$pmi) * 1.15)) +
+  scale_color_manual(values = c("低频强绑定 (Nxy=2)" = "#dc2626", "较高频共现 (Nxy>=3)" = "#0284c7")) +
+  theme_stat_lab(base_size = 11.5) +
+  labs(
+    title = "BPE 分词后语料 PMI 完备度审计榜单",
+    subtitle = sprintf("共检出 %d 个共现 >= 2 次的二元词对，展示前 15 位", nrow(pmi_dt)),
+    x = NULL,
+    y = "点互信息 PMI (bits)",
+    color = NULL
+  )
+```
+
+### 词级 Loss 探针实战
+
+`probe_token_losses()` 的核心技巧只有一行：在 `nnf_cross_entropy()` 中显式传入 `reduction = "none"`。
+
+原仓库 `token_quality/loss_probe.R` 对 2000 个随机 Batch 抽样后，利用 `data.table` 迅速按 `token_id` 聚合均值与方差。我们在 Toy 语料上用第 2 章的 `TransformerBlock` 训练一个迷你模型 25 步（故意保持在半收敛状态以便观察误差分化），然后启动词级探针：
+
+```{r}
+#| label: ch04-loss-probe
+source("R/atomic_blocks.R")
+torch_manual_seed(42)
+
+seq_len <- 28L
+pad_to_len <- function(ids, len, pad_id) {
+  if (length(ids) >= len) return(ids[seq_len(len)])
+  c(ids, rep(pad_id, len - length(ids)))
+}
+mat_ids <- do.call(rbind, lapply(id_list, pad_to_len, len = seq_len + 1L, pad_id = tokenizer$pad_idx))
+x_mat <- torch_tensor(mat_ids[, 1:seq_len], dtype = torch_long())
+y_mat <- torch_tensor(mat_ids[, 2:(seq_len + 1L)], dtype = torch_long())
+
+ToyBackboneLM <- nn_module(
+  "ToyBackboneLM",
+  initialize = function(vocab_size, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 32L) {
+    self$tok_emb <- nn_embedding(vocab_size, dim)
+    self$layers <- nn_module_list(lapply(
+      seq_len(n_layers), function(i) TransformerBlock(dim, n_heads, max_seq_len)
+    ))
+    self$norm_f <- RMSNorm(dim)
+  },
+  forward = function(x) {
+    h <- self$tok_emb(x)
+    for (i in seq_along(self$layers)) h <- self$layers[[i]](h)
+    nnf_linear(self$norm_f(h), weight = self$tok_emb$weight)
+  }
+)
+
+model <- ToyBackboneLM(vocab_size = target_vocab)
+opt <- optim_adamw(model$parameters, lr = 0.008)
+for (step in seq_len(25L)) {
+  opt$zero_grad()
+  logits <- model(x_mat)
+  loss <- nnf_cross_entropy(logits$view(c(-1, target_vocab)), y_mat$view(-1), ignore_index = tokenizer$pad_idx)
+  loss$backward()
+  opt$step()
+}
+
+model$eval()
+loss_profile <- probe_token_losses(
+  logits_fn = function(x) model(x),
+  x_tensor = x_mat,
+  y_tensor = y_mat,
+  decode_fn = function(id) tokenizer$decode(id),
+  ignore_ids = c(tokenizer$pad_idx, tokenizer$bos_idx, tokenizer$eos_idx)
+)
+
+loss_top10 <- head(loss_profile[freq >= 3L, .(词元 = token, 频次 = freq, 平均损失 = round(avg_loss, 2), 标准差 = round(loss_sd, 2))], 10)
+```
+
+```{r}
+#| label: tbl-ch04-loss-probe
+#| tbl-cap: "词级 Loss 探针：出现频次 >= 3 的高平均预测误差词元前 10 名"
+#| echo: false
+knitr::kable(loss_top10, align = c("l", "r", "r", "r"))
+```
+
+```{r}
+#| label: fig-ch04-loss-probe
+#| fig-cap: "词级 Loss 探针结果：出现频次 >= 3 的高平均预测误差词元"
+top_bad <- head(loss_profile[freq >= 3L & nzchar(trimws(token))], 12)
+top_bad[, token := factor(token, levels = rev(token))]
+
+ggplot(top_bad, aes(x = token, y = avg_loss, fill = freq)) +
+  geom_col(width = 0.65) +
+  coord_flip() +
+  scale_fill_gradient(low = "#38bdf8", high = "#dc2626", breaks = 3:5) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "高频高误差词元排行榜 (Token-level Loss Probe)",
+    subtitle = "重点关注同时具备较高频次与高交叉熵损失的词元",
+    x = NULL,
+    y = "平均交叉熵损失 (avg_loss)",
+    fill = "出现频次"
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 全量语料上的 PMI 盲区暴露：
+   在 `stat-llm-lab` 的全量 800 MB 语料中，筛选频次 $N_{xy} < 300$ 且 PMI 极高的实体后，前几名包括 `鲍威尔`（$N_{xy}=71, \text{PMI}=13.48$）、`星球大战`（$176, 13.47$）、`奥斯汀`（$70, 13.42$）、`配方奶粉`（$67, 13.41$）、`脱贫致富`（$133, 13.40$）、`美国总统拜登`（$80, 13.38$）与 `钛合金`（$42, 13.38$）。这直接暴露出该语料库对当代政治新闻报道的覆盖极其有限——如果直接拿去回答实时新闻或美国大选相关提问，模型大概率会胡言乱语。
+2. 高 Loss 探针如何反哺第 3 章清洗规则：
+   全量模型的 `loss_probe.R` 诊断显示，凡是包含大量外国译名（例如“文森特·威廉·梵高”）或专有名词密度极高的段落，其对应词元的平均预测 Loss 常年飙在 `6.0 ~ 8.0` 以上。因为 15M 参数的小模型根本不具备死记硬背长串音译符号的容量，强行保留这类文本只会把梯度带偏。正是这项发现促使我们在第 3 章的 `filter_lines.R` 中专门加入了汉字间隔号译名过滤正则（如上文 Toy 探针中也能看到间隔号 `·` 本身就进入了高误差前列）。
+3. 解码单个 Token 时的 PCRE2 编码暗坑：
+   在编写 `probe_token_losses()` 调用 `tokenizer$decode(id)` 逐个还原词元时，我们踩出了一个隐蔽的底层 Bug：当传入的单个子词恰好是纯 ASCII（如 `"."` 或英文字符）时，`bpe_decode()` 返回的字符串在 R 中不会标记 UTF-8 属性，导致带有 `\x{4e00}` 等宽码点范围的 PCRE 正则报 `character code point value in \x{} or \o{} is too large` 错误。在 `R/tokenizer.R` 的正则前加上 `(*UTF)` 标记即可彻底修复。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/corpus_audit.R` | `compute_bigram_pmi()` 与 `probe_token_losses()` | `token_quality/loss_probe.R`、`readme.md` 第四章 |
+| `data-sample/ch04_audit_corpus.txt` | 含专业术语、低频新闻实体与长译名的 30 条示例语料 | — |
+| `scripts/toy_ch04_corpus_audit.R` | 第 4 章独立可运行诊断脚本 | — |

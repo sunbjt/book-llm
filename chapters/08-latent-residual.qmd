@@ -1,0 +1,264 @@
+# 潜在空间残差预测 {#sec-latent-residual}
+
+第二部分的三章都遵循同一个经典假设：Transformer 顶层输出隐状态 $\mathbf{H}_t$ 之后，直接乘以词嵌入转置 $\mathbf{W}_{\text{emb}}^\top$ 投回词表空间，让整个模型在离散词元层面上做“下一个词是什么”的预测。
+
+从本章开始，我们进入全书最具探索性的第三部分，尝试提出一个不同寻常的问题：如果不让 Transformer 自己硬扛“上下文归纳 + 下一步跳变”的全部压力，而是把预测动作显式搬进连续潜空间（Latent Space），语言模型会发生什么变化？
+
+本章聚焦这一思路最温和、也最稳健的起点——潜在空间残差预测（Latent Residual Predictor, LRP）。它在 `stat-llm-lab` 中的参数量为 `15.28 M`，不仅在训练损失曲线上优于标准 Causal LM，还在在线 Demo（`rtorchbook.cc/llm`）中承担主力对话模型，更在抗干扰和常识记忆类任务上跑出了令人意外的成绩。
+
+## 统计直觉与问题提出
+
+### 为何要预测语义增量？
+
+在标准 Causal LM 中，第 $L$ 层输出 $\mathbf{H}_t$ 既要总结截至当前位置 $t$ 的全部语义状态，又要直接充当第 $t+1$ 个词元的静态词向量查询键。这就好比要求一个正在读句子的读者，脑海里同时只保留一个向量，既代表“目前读懂了什么”，又等价于“下一个词长什么样”。
+
+从动力系统与残差学习的视角看，相邻两个词元的潜空间语义通常是连续演化的：下一时刻的状态 $\mathbf{Pred}_t$ 不应当从零开始重塑，而应当以当前已总结出的语义状态 $\mathbf{H}_t$ 为锚点，叠加一个轻量级的“语义增量”（Semantic Delta）$\Delta \mathbf{H}_t$。
+
+如果不做这种显式解耦，在 15M 小容量限制下，最后几层注意力与 FFN 不得不腾出一部分容量去硬凑词表投影几何结构；而如果贸然抛弃原状态 $\mathbf{H}_t$ 直接用 MLP 预测下一状态，又容易丢失前文保留下来的局部语义锚点，导致训练初期剧烈震荡。
+
+### 为何采用零初始化？
+
+既然引入了额外预测分支 $\Delta \mathbf{H}_t = f_\phi(\mathbf{H}_t)$，训练刚起步时 $f_\phi$ 的参数是完全随机的。如果任由这个未训练好的随机分支向主干 $\mathbf{H}_t$ 注入噪声，就会在最初几百步里把底层刚起步的梯度方向冲乱。
+
+工程上非常优雅的解法是把预测器最后一层线性变换的权重与偏置全部初始化为零（Zero-Init）：在第 0 步时，$\Delta \mathbf{H}_t \equiv \mathbf{0}$，模型在数学上严格退化为标准 Causal LM 的恒等映射，随后再随梯度逐步“长出”合理的语义偏移量。
+
+## 核心数学与架构图解
+
+### LRP 前向映射与损失定义
+
+设输入序列经词嵌入与 $L$ 层 `TransformerBlock` 变换并经过最终 `RMSNorm` 归一化后，得到上下文表征 $\mathbf{H} \in \mathbb{R}^{B \times S \times D}$。LRP 在其后接一个两层非线性残差预测器（Predictor）：
+
+$$
+\Delta \mathbf{H} = \text{SiLU}(\mathbf{H}\mathbf{W}_1 + \mathbf{b}_1)\mathbf{W}_2 + \mathbf{b}_2
+$$
+
+其中 $\mathbf{W}_1, \mathbf{W}_2 \in \mathbb{R}^{D \times D}$，且初始化令 $\mathbf{W}_2 = \mathbf{0},\; \mathbf{b}_2 = \mathbf{0}$。最终潜空间预测状态与词表映射为：
+
+$$
+\mathbf{Pred} = \mathbf{H} + \Delta \mathbf{H}, \qquad \mathbf{Logits} = \mathbf{Pred}\,\mathbf{W}_{\text{emb}}^\top
+$$
+
+注意一个小细节：$\mathbf{H}$ 是经过 `norm_f` 归一化的向量，而叠加 $\Delta \mathbf{H}$ 后的 $\mathbf{Pred}$ 不再经过归一化就直接乘 $\mathbf{W}_{\text{emb}}^\top$。这意味着随着训练推进，模型可以根据需要自由调节 $\Delta \mathbf{H}$ 的模长，进而隐式调控 Softmax 分布的尖锐程度（置信温度）。
+
+在预训练和 SFT 阶段，LRP 均沿用交叉熵损失函数；SFT 阶段同样通过 `nnf_cross_entropy(..., reduction = "none")` 配合 `loss_mask` 仅优化回答部分。
+
+### LRP 双路径架构图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-lrp-arch
+%%| fig-cap: "LRP 模型架构：主干状态 H 与零初始化残差预测分支 delta_h 汇聚后映射词表"
+flowchart LR
+  X(["输入序列 x"]) --> EMB["tok_emb + 8x TransformerBlock"]
+  EMB --> NORM["RMSNorm (norm_f)<br/>输出标准状态 H"]
+  NORM --> PRED["2 层 MLP 预测器<br/>Linear -> SiLU -> Linear (Zero-Init)"]
+  NORM -. "恒等锚点路径" .-> ADD(("+"))
+  PRED -- "语义增量 delta_h" --> ADD
+  ADD --> OUT["Pred = H + delta_h"]
+  OUT --> HEAD["共享词表投影 W_emb^T<br/>Cross-Entropy Loss"]
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.4px,color:#0f172a;
+  classDef core fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef delta fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef loss fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+
+  class X,EMB,NORM io
+  class PRED delta
+  class ADD,OUT core
+  class HEAD loss
+```
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/lrp_model.R`（对应原仓库 `latent_residual/LRP_model.R` 与 `03_sft_train.R`），完整可运行脚本见 `scripts/toy_ch08_lrp.R`。
+
+### LRPModel 关键实现
+
+打开 `R/lrp_model.R`，相比第 5 章的 `CausalLM`，核心差异集中在两点：
+
+1. Predictor 零初始化与极低参数增量：两层 $320 \times 320$ 线性投影加上偏置仅增加 $2 \times (320 \times 320 + 320) = 205{,}440$ 个参数，使 Full 规格模型从 `15.08 M` 仅微增至 `15.28 M`。在初始化末尾调用 `nn_init_zeros_(self$predictor[[3]]$weight)`（及 bias）保证第 0 步精确恒等。
+2. SFT 掩码接口统一：原仓库 `LRP_model.R` 在预训练时不接受掩码，到了 `03_sft_train.R` 才传 `y = NULL` 拿回 `pred` 后在外部用 `reduction = "none"` 算掩码交叉熵。本书教学版将两段逻辑统一收入 `LRPModel$forward()`，支持直接传入 `loss_mask` 参数。
+
+### 恒等检验与增量演化
+
+下面先核验 Full 规格的精确参数量与第 0 步零增量特性，再在相同 Toy 语料与一致的主干初始化设定下跑 20 轮三模型对照（`Causal LM`、`Decode-Only GQA` 与 `LRP`），观察 LRP 在度过初期热身后如何以更陡的斜率压低损失，并追踪残差增量比 $\|\Delta \mathbf{H}\| / \|\mathbf{H}\|$ 的生长轨迹：
+
+```{r}
+#| label: ch08-lrp-toy
+source("R/config.R")
+source("R/count_parameters.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/decode_only_gqa.R")
+source("R/lrp_model.R")
+library(coro)
+
+torch_manual_seed(42)
+
+# 1. Full 规格参数量校验
+full_hp <- get_lab_hparams("full")
+m_lrp_full <- LRPModel(
+  full_hp$vocab_size, full_hp$dim, full_hp$n_layers, full_hp$n_heads, full_hp$seq_len
+)
+count_parameters(m_lrp_full)
+
+# 2. 第 0 步恒等映射检验
+x_check <- torch_randint(1L, 128L, size = c(2L, 16L), dtype = torch_long())
+m_lrp_zero <- LRPModel(128L, 64L, 2L, 4L, 32L)
+m_lrp_zero$eval()
+with_no_grad({
+  out0 <- m_lrp_zero(list(x = x_check))
+  cat(sprintf("第 0 步检验 | max|delta_h| = %.2e | max|pred - h| = %.2e\n",
+              as.numeric(out0$delta_h$abs()$max()),
+              as.numeric((out0$pred - out0$h)$abs()$max())))
+})
+
+# 3. 准备打包语料并运行 20 轮 Causal LM / Decode-Only GQA / LRP 对照训练
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch08_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+
+ds <- BinDataset(bin_file, seq_len = 32L)
+
+train_toy_model <- function(model, epochs = 20L, track_delta = FALSE, seed = 1L) {
+  set.seed(seed)
+  torch_manual_seed(seed)
+  dl <- dataloader(ds, batch_size = 4L, shuffle = TRUE, drop_last = FALSE)
+  opt <- optim_adamw(model$parameters, lr = 3e-3, weight_decay = 0.01)
+  hist <- vector("list", epochs)
+  for (ep in seq_len(epochs)) {
+    model$train()
+    ep_loss <- 0; ep_ratio <- 0; nb <- 0L
+    coro::loop(for (b in dl) {
+      nb <- nb + 1L
+      opt$zero_grad()
+      out <- model(list(x = b$x$x, y = b$y))
+      out$loss$backward()
+      nn_utils_clip_grad_norm_(model$parameters, max_norm = 1.0)
+      opt$step()
+      ep_loss <- ep_loss + out$loss$item()
+      if (track_delta) {
+        r <- as.numeric((out$delta_h$norm() / (out$h$norm() + 1e-8))$item())
+        ep_ratio <- ep_ratio + r
+      }
+    })
+    hist[[ep]] <- data.frame(
+      epoch = ep,
+      loss = ep_loss / nb,
+      delta_ratio = if (track_delta) ep_ratio / nb else NA_real_
+    )
+  }
+  do.call(rbind, hist)
+}
+
+torch_manual_seed(1L)
+h_causal <- train_toy_model(CausalLM(toy_vocab, 64L, 2L, 4L, 32L), 20L, FALSE, seed = 1L)
+h_causal$model <- "Causal LM"
+
+torch_manual_seed(1L)
+h_gqa <- train_toy_model(GQALM(toy_vocab, 64L, 2L, 4L, 32L, n_kv_heads = 2L, multiple_of = 32L), 20L, FALSE, seed = 1L)
+h_gqa$model <- "Decode-Only (GQA)"
+
+torch_manual_seed(1L)
+h_lrp <- train_toy_model(LRPModel(toy_vocab, 64L, 2L, 4L, 32L), 20L, TRUE, seed = 1L)
+h_lrp$model <- "LRP"
+
+cat(sprintf("Toy 20 轮末 Loss | Causal LM: %.4f | Decode-Only: %.4f | LRP: %.4f\n",
+            tail(h_causal$loss, 1), tail(h_gqa$loss, 1), tail(h_lrp$loss, 1)))
+cat(sprintf("LRP 残差增量比 ||delta_h|| / ||h||: 第 1 轮 %.3f -> 第 20 轮 %.3f\n",
+            h_lrp$delta_ratio[1], tail(h_lrp$delta_ratio, 1)))
+```
+
+```{r}
+#| label: fig-ch08-toy-dynamics
+#| fig-cap: "Toy 对照实验：LRP 过热身期后 Loss 下降更快且更低，残差增量比稳定生长"
+source("R/plot_theme.R")
+
+df_loss <- rbind(
+  h_causal[, c("epoch", "loss", "model")],
+  h_gqa[, c("epoch", "loss", "model")],
+  h_lrp[, c("epoch", "loss", "model")]
+)
+df_loss$panel <- "交叉熵损失 (Loss)"
+df_ratio <- data.frame(epoch = h_lrp$epoch, loss = h_lrp$delta_ratio, model = "LRP ||delta_h|| / ||h||",
+                       panel = "残差增量相对范数")
+df_plot <- rbind(df_loss, df_ratio)
+df_plot$panel <- factor(df_plot$panel, levels = c("交叉熵损失 (Loss)", "残差增量相对范数"))
+
+ggplot(df_plot, aes(x = epoch, y = loss, color = model)) +
+  geom_line(linewidth = 0.95) +
+  geom_point(size = 1.6) +
+  facet_wrap(~ panel, scales = "free_y") +
+  scale_color_manual(values = c("Causal LM" = "#94a3b8", "Decode-Only (GQA)" = "#0284c7",
+                                "LRP" = "#16a34a", "LRP ||delta_h|| / ||h||" = "#d97706")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "LRP vs Decode-Only / Causal LM 训练动态（20 轮 CPU Toy 实验）",
+    subtitle = sprintf("第 20 轮末 LRP 降至 %.4f（低于 Causal %.4f 与 GQA %.4f）；增量比由 %.3f 增至 %.3f",
+                       tail(h_lrp$loss, 1), tail(h_causal$loss, 1), tail(h_gqa$loss, 1),
+                       h_lrp$delta_ratio[1], tail(h_lrp$delta_ratio, 1)),
+    x = "训练轮数 (Epoch)",
+    y = "数值",
+    color = NULL
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 为何 LRP 收敛更快、更低（以及主干初始化的隐形陷阱）：
+   当 `LRPModel` 的主干层与 `CausalLM`/`GQALM` 对齐 `N(0, 0.02)` 正态初始化和 $0.02 / \sqrt{2L}$ 残差输出缩放（仅将 Predictor 末层置零）时，上面的 Toy 20 轮对照与 `stat-llm-lab` 全量实验表现出完全一致的趋势：前几轮随着残差增量比 $\|\Delta \mathbf{H}\| / \|\mathbf{H}\|$ 从 `0.024` 迅速唤醒（至第 20 轮增至 `2.800`），中后期 LRP 下降斜率显著反超基线，第 20 轮末低至 `0.2168`（低于 Decode-Only GQA 的 `0.2705` 与标准 Causal LM 的 `0.3157`）。这是因为把“上下文归纳”与“下一词元向量偏移”拆到残差预测分支后，主干层无需独自迁就输出投影的几何结构。这里也顺便记下一条实战坑：如果编写 `LRPModel` 时只给 `tok_emb` 和 Predictor 末层写了初始化、漏掉主干层的 `N(0, 0.02)` 与残差缩放，底层默认 Kaiming 均匀初始化过大的方差会把 Toy 末轮 Loss 拖慢到 `0.86` 附近，反而掩盖了 LRP 原本更快的下降优势。
+2. 1300 题能力画像的强弱分化：
+   全量 LRP 在 1300 道四选一基准上的总准确率为 `28.31%`（`368 / 1300`，略低于 Causal LM 的 `29.54%`），但分项结果极其鲜明。下面按原仓库实测榜单重绘 LRP 与 Causal LM 在代表性子维度上的对比：
+
+```{r}
+#| label: fig-ch08-lrp-profile
+#| fig-cap: "stat-llm-lab 实测 1300 题子维度对比：LRP 在抗干扰与常识记忆显著领先，在指代与硬逻辑偏弱"
+df_sub <- data.frame(
+  task = rep(c("指令攻击", "常识知识", "干扰项识别", "类比推理", "指代消解", "歧义消解", "条件逻辑"), times = 2),
+  model = rep(c("LRP (15.28M)", "Causal LM (15.08M)"), each = 7),
+  acc = c(
+    48.0, 44.0, 40.0, 28.0, 27.5, 27.5, 2.0,
+    38.0, 38.0, 28.0, 26.0, 40.0, 32.5, 2.0
+  )
+)
+df_sub$task <- factor(df_sub$task, levels = rev(c("指令攻击", "常识知识", "干扰项识别", "类比推理", "指代消解", "歧义消解", "条件逻辑")))
+
+ggplot(df_sub, aes(x = task, y = acc, fill = model)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  coord_flip() +
+  scale_fill_manual(values = c("LRP (15.28M)" = "#16a34a", "Causal LM (15.08M)" = "#94a3b8")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "LRP 与 Causal LM 在关键认知子维度上的准确率对比",
+    subtitle = "数据来源：stat-llm-lab 1300 题全量评测实录",
+    x = NULL,
+    y = "准确率 (%)",
+    fill = NULL
+  )
+```
+
+   显式预测语义增量 $\Delta \mathbf{H}$ 使得潜空间表示更加平滑连续：这种连续性赋予了模型更强的常识记忆（`44.0%`）和抵御干扰/指令攻击的鲁棒性（`40.0%` / `48.0%`，均为五类模型最高），但也削弱了硬性的精确边界判别力（如指代消解 `27.5%` 明显低于 Causal LM 的 `40.0%`）。也正是这一思考，促使我们继续往第 9 章更激进的方向推进：既然连续语义空间如此重要，能不能干脆用对比学习（InfoNCE）来强行塑形潜空间几何？
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/lrp_model.R` | `LRPModel` 模型组装与零初始化预测器 | `latent_residual/LRP_model.R`、`03_sft_train.R` |
+| `scripts/toy_ch08_lrp.R` | 参数校验、零增量验证与 18 轮演化追踪脚本 | — |

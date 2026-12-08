@@ -1,0 +1,437 @@
+# 跨词表软标签知识蒸馏 {#sec-distillation}
+
+当 15M 参数底座模型已经能用 `2e-3` 学习率稳步收敛时，一个很自然的工程念头就会冒出来：既然本地显卡上还放着 `Qwen/Qwen3.5-0.8B` 这类几十倍参数量的开源教师模型，能不能让大模型提前把海量语料“做一遍题”，再用这些概率分布去喂养我们的 15M 小学生？
+
+本章拆解 `stat-llm-lab/Distillation/` 构建的跨语言（Python 教师推理 + Arrow 落盘 $\rightarrow$ R `torch` 异步训练）软标签蒸馏流水线。更重要的是，本章完整复盘了真实实验里的一个典型负结果：按 `0.4 CE + 0.6 KL` 认真对齐词表、跑完数小时落盘的软蒸馏模型，为什么反而在知识记忆（`-10pt`）和对抗鲁棒性（`-12pt`）上跑输退化后的纯交叉熵基线？
+
+## 统计直觉与问题提出
+
+### 硬蒸馏为何丢暗知识
+
+把大模型知识迁给小模型，最直接的做法叫硬蒸馏（Hard Distillation）：让教师模型生成一批文本，学生按常规预训练只学每个位置的 `Top-1` 结果。这样做会丢掉两块重要信息：
+
+1. 类间相似结构完全坍塌：面对上文“今天天气真好，我心情非常”，教师模型或许给出 `开心 (0.46)`、`高兴 (0.38)`、`愉快 (0.10)` 三个高度接近的候选。如果截断成独热标签 `[1, 0, 0, ...]`，学生只被告知“`开心` 是唯一真理、`高兴` 跟 `桌子` 一样都是错的”，白白损失了教师学到的近义分布暗知识（Dark Knowledge）。
+2. 条件熵尺度无从感知：有的位置（如固定成语收尾）教师极其确定（`Top-1 = 0.98`），有的位置（如开放式接续）高度发散（`Top-1 = 0.15`）。硬标签给所有位置赋予同样的锐利惩罚，逼迫小容量网络死记低确定性长尾噪声。
+
+软蒸馏（Soft Distillation）通过保存教师在每个位置的前 $K$ 个高概率候选分布并最小化 KL 散度，把上述条件概率地形完整传递给学生。
+
+### 跨词表对齐工程难题
+
+如果师生共享同一个词表，软标签只要对齐整数 ID 即可。但在真实项目里，教师 `Qwen3.5-0.8B` 拥有十余万级多语种词表，而我们的 R 学生为了把 Embedding 压进 15M 预算，自建的 `bpe_16k.model` 词表只有 $V = 2^{14} = 16384$。
+
+同一句话在教师眼里是 3 个粗粒度词元，在学生眼里可能被拆成 5 个细粒度子词。如果直接拿下标逐个硬对，错一位就会满盘皆输；如果把单个教师候选解码成字符串再直接调用常规文本清洗函数 `.strip()`，前导空格（如 BPE 词首标记 `\u2581`）会被误删，造成子词边界错位与 `UNK` 爆炸。此外，部分 HuggingFace 分词器对中文返回的是 UTF-8 字节偏移（一个汉字占 3 字节）而非字符偏移，必须先自动检测并统一折算回 Unicode 字符区间。
+
+## 核心数学与架构图解
+
+### 非对称词表怎么对齐
+
+把“我非常喜欢苹果汁”这 8 个字同时喂给大模型（教师）和小模型（学生），两边切出来完全不一样：
+
+- 教师切成 4 块：`我` | `非常` | `喜欢` | `苹果汁`
+- 学生切成 6 块：`我` | `非` | `常` | `喜欢` | `苹果` | `汁`
+
+词表和序列长度都不一样，核心思想其实只有两句大白话：位置按“第几个字”挂钩，词表靠“解码再重切”翻译。
+
+1. 第一步：位置怎么对上（按字找教师）
+   看学生当前要猜的那个词是从原文第几个字开始的，顺藤摸瓜找“当初教师是在哪一步猜出这个字的”：
+   - 学生读到 `我非常喜欢`，准备猜下一块 `苹果`（从“苹”字开始）。在教师眼里，“苹”和后面的“果”“汁”被包在同一个整词 `苹果汁` 里，是教师读完 `喜欢` 那一步一起猜出来的；
+   - 等学生往前走一步，读到 `我非常喜欢苹果`，准备猜最后一个字 `汁`——“汁”依然落在教师同一个 `苹果汁` 里！
+   所以遇到“教师切得粗、学生切得细”时，学生连续两步直接共用教师那同一份预测清单，唯一的区别是：猜 `苹果` 时看候选词的开头第 0 个字，猜 `汁` 时看候选词的第 2 个字。（反过来，如果学生待猜的字正好落在教师开头的第一个整词内部，由于教师还没开始预测，这一步就直接标记跳过。）
+
+2. 第二步：词表怎么对上（解码成字再用学生分词器切碎）
+   比如教师读完 `喜欢` 后，在自己词表里给出了 5 个候选及概率：
+   `苹果汁 (0.40)`、`苹果 (0.25)`、`喝果汁 (0.15)`、`橘子汁 (0.10)`、`香蕉 (0.05)`。
+   学生词表里根本没有 `苹果汁` 这个编号，怎么办？把这几个候选还原成中文字符串，再用学生自己的分词器全部重新切一遍，然后按刚才记下的字内位置挑选对应子词并把概率相加：
+   - 轮到学生猜 `苹果`（看开头位置）：`苹果汁` 切开是 `[苹果, 汁]`，开头是 `苹果`（0.40）；`苹果` 开头也是 `苹果`（0.25），两者合并成 `苹果 = 0.65`。`喝果汁` 开头是 `喝`（0.15），`橘子汁` 开头是 `橘`（0.10），`香蕉` 是 `香蕉`（0.05）。
+   - 轮到学生猜 `汁`（看第 2 个字，即 0 起始的 2 号位）：`苹果` 和 `香蕉` 根本没有第 3 个字，直接淘汰出局；剩下 `苹果汁`（0.40）、`喝果汁`（0.15）、`橘子汁`（0.10）的第 3 个字全是 `汁`，合并成 `汁 = 0.65`。
+
+| 学生当前输入 | 学生目标 | 借用教师哪步预测 | 从候选第几字截取 | 重切合并后学生得到的软标签 |
+| :--- | :--- | :--- | :--- | :--- |
+| `我` | `非` | 读完 `我` 后（猜 `非常`） | 第 0 字 | `非: 0.45`, `很: 0.25`, `特: 0.15`, `十: 0.08` |
+| `非` | `常` | 同上（复用同一份清单） | 第 1 字 | `常: 0.45`, `别: 0.15`, `分: 0.08`（短词 `很` 淘汰） |
+| `常` | `喜欢` | 读完 `非常` 后（猜 `喜欢`） | 第 0 字 | `喜欢: 0.50`, `开心: 0.20`, `高兴: 0.12`, `喜爱: 0.08` |
+| `喜欢` | `苹果` | 读完 `喜欢` 后（猜 `苹果汁`） | 第 0 字 | `苹果: 0.65`, `喝: 0.15`, `橘: 0.10`, `香蕉: 0.05` |
+| `苹果` | `汁` | 同上（复用同一份清单） | 第 2 字 | `汁: 0.65`（`苹果` 与 `香蕉` 因长度不够淘汰） |
+
+工程落地时只多加了两层防踩坑细节：一是编码前先校准 HuggingFace 分词器返回的是 UTF-8 字节位置还是字符位置（`resolve_offset_unit()`），并禁用会误删空格的 `.strip()`；二是从表格最后一栏可以看到，短词淘汰后剩下的总概率（如 `0.68`、`0.65`）不足 `1.0`，且词尾复用近似了前序条件分布，这正是下一节引入“覆盖率加权”的原因。
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-cross-vocab-align
+%%| fig-cap: "“我非常喜欢苹果汁”的非对称分词位置绑定与重切合并示意"
+flowchart TB
+    classDef ruler fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef tnode fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef snode fill:#ecfdf5,stroke:#10b981,color:#065f46
+    classDef proj fill:#fef9c3,stroke:#ca8a04,color:#713f12
+
+    R["原文 8 个字: [0 我][1 非][2 常][3 喜][4 欢][5 苹][6 果][7 汁]"]:::ruler
+
+    subgraph T["教师切 4 块"]
+        direction LR
+        T1["我"]:::tnode
+        T2["非常"]:::tnode
+        T3["喜欢"]:::tnode
+        T4["苹果汁 (第3步预测结果)"]:::tnode
+    end
+
+    subgraph S["学生切 6 块 (猜后半段时两者共用教师第 3 步)"]
+        direction LR
+        S4["步4 猜 '苹果' -> 取候选开头"]:::snode
+        S5["步5 猜 '汁' -> 取候选第3字"]:::snode
+    end
+
+    subgraph P["教师候选: 苹果汁(0.40), 苹果(0.25), 喝果汁(0.15), 橘子汁(0.10), 香蕉(0.05)"]
+        direction LR
+        P4["步4 合并开头: 苹果=0.65, 喝=0.15, 橘=0.10, 香蕉=0.05"]:::proj
+        P5["步5 合并第3字: 汁=0.65 (短词 苹果/香蕉 淘汰)"]:::proj
+    end
+
+    R --> T
+    R --> S
+    T4 --> S4 --> P4
+    T4 --> S5 --> P5
+```
+
+### Coverage 加权 KL 损失
+
+由于跨词表投影后会经过两重“失血”——先从全词表截断到 Top-$K$（$K=16$），再把落入学生 `PAD`/`UNK`/`BOS`/`EOS` 等无效桶的候选碎片剔除——每个位置 $t$ 上最终存活下来的教师概率总和并不等于 $1$，记作覆盖率（Coverage）$M_t$：
+
+$$
+M_t = \sum_{k=1}^{K} p_{T, t}^{(k)} \in [0, 1], \qquad
+q_{T, t}^{(k)} = \frac{p_{T, t}^{(k)}}{M_t + \varepsilon}
+$$
+
+原仓库在投影脚本 `01b_student_project.py` 中特意提供 `--no-normalize` 参数，故意把未归一化的原始累加概率存进 Arrow。在 R 端训练脚本 `02_train.R` 计算 KL 散度时，先把条件分布 $q_T$ 拉齐到单形体内计算局部散度，再回乘覆盖率 $M_t$：
+
+$$
+\mathcal{L}_{\text{KD}, t} = M_t \sum_{k=1}^{K} q_{T, t}^{(k)} \left(\log q_{T, t}^{(k)} - \log p_{S}^{(T)}(y_k \mid x_{\le t})\right)
+$$
+
+其中 $p_{S}^{(T)} = \text{softmax}(\mathbf{z}_S / T)$ 为经温度 $T$ 平滑后的学生预测分布。如果不乘 $M_t$，那些 $90\%$ 概率落在词表碎片之外、只剩 $M_t = 0.10$ 的边界位置会被强行放大 10 倍当作“全部真理”来拟合，导致梯度剧烈震荡。最后按比例 $\alpha = 0.4$ 混合硬标签交叉熵：
+
+$$
+\mathcal{L}_{\text{total}} = (1 - \alpha)\, T^2\, \mathcal{L}_{\text{KD}} + \alpha\, \mathcal{L}_{\text{CE}} = 0.6\,\mathcal{L}_{\text{KD}} + 0.4\,\mathcal{L}_{\text{CE}} \quad (T = 1)
+$$
+
+### Top-K 截断存储权衡
+
+全量保存 800MB 语料在十万词表上的完整 Float16 分布需要数 TB 磁盘，物理上不可行。`stat-llm-lab` 在预实验中测试了不同截断宽度 $K$：从 `Top-8` 放宽到 `Top-16`，中位累计覆盖概率提升约 5%；而继续倍增到 `Top-32` 仅多换来约 1% 的概率质量，却会让 `.arrow` 磁盘占用与后续 `torch_gather` 显存开销整整翻一倍（+100%）。因此工程上拍板锁定 `TOP_K = 16`。
+
+### 双生态离线蒸馏管线
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-distill-pipeline
+%%| fig-cap: "Python 教师离线推理、字符偏移投影与 R torch 异步蒸馏双生态流水线"
+flowchart TB
+    classDef py fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef io fill:#fef9c3,stroke:#ca8a04,color:#713f12
+    classDef rlang fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    subgraph S1["阶段 A：Python 教师推理 (01a_teacher_logits.py)"]
+        direction TB
+        RAW["pretrain_clean.jsonl"]:::py
+        TEACH["Qwen3.5-0.8B 基座 (LSE_CHUNK=8192)"]:::py
+        OFF["UTF-8 字节/字符偏移自检"]:::py
+        RAW --> TEACH --> OFF
+    end
+
+    C1["teacher_chunks/*.arrow + .meta.json (Top-16 + 偏移)"]:::io
+
+    subgraph S2["阶段 B：跨词表字符投影 (01b_student_project.py)"]
+        direction TB
+        YTTM["youtokentome 编码学生 BPE (V=16384)"]:::py
+        PROJ["find_teacher_signal + project_topk (--no-normalize)"]:::py
+        YTTM --> PROJ
+    end
+
+    C2["chunks/*.arrow (x, y_hard, topk_ids, topk_probs, loss_mask)"]:::io
+
+    subgraph S3["阶段 C：R torch 异步训练 (02_train.R)"]
+        direction TB
+        FUT["future 后台预取下一个 Arrow 分块"]:::rlang
+        STU["CausalLM (15.08 M)"]:::rlang
+        LOSS["distill_loss_fn (alpha=0.4: 0.6*M*KL + 0.4*CE)"]:::rlang
+        FUT --> STU --> LOSS
+    end
+
+    OFF --> C1 --> YTTM
+    PROJ --> C2 --> FUT
+```
+
+注意图中的教师选型细节：`01a_teacher_logits.py` 特意选用基座版 `Qwen/Qwen3.5-0.8B` 而非 Instruct 对话微调版，因为对话模型的下一词分布会系统性偏向问答模板收束，与预训练文档续写分布存在明显错位；同时阶段 B 在 Python 侧特意安装与 R 包 `tokenizers.bpe` 同源的底层 C++ 库 `youtokentome`，从根源上消灭两边 BPE 切分规则不一致的隐患。
+
+## R torch 源码拆解与示例
+
+### 字符对齐与异步读盘
+
+教学模块 [distillation.R](https://github.com/sunbjt/book-llm/blob/main/R/distillation.R) 完整提炼了原仓库 `01b_student_project.py` 的字符区间投影算法与 `02_train.R` 的 Coverage 加权混合损失：
+
+1. `distill_loss_fn`（[第 12–60 行](https://github.com/sunbjt/book-llm/blob/main/R/distillation.R#L12-L60)）：对传入的 `[B, S, K]` 教师索引与原始非归一化概率执行 1-based 越界拦截，计算每步覆盖率 `M <- safe_topk_probs$sum(dim = 3L, keepdim = TRUE)`，在 Top-K 子集上归一化出 `q_T`，通过 `torch_gather` 抽取学生对应位置对数概率并乘以 `M` 加权汇总，最后与带 `ignore_index = -100L` 的硬标签 CE 损失按 `alpha` 加权。
+2. `find_teacher_signal` 与 `build_student_sample_toy`（[第 87–204 行](https://github.com/sunbjt/book-llm/blob/main/R/distillation.R#L87-L204)）：在统一字符坐标尺上输入学生下一目标词元起始坐标 `b`，返回挂靠的教师预测步 `teacher_step` 与词内字符偏移 `inner_offset`，再对教师 Top-K 候选重切并合并同 ID 概率，直接组装出 `(x, y_hard, topk_ids, topk_probs, loss_mask)` 训练样本。
+3. `project_teacher_topk_toy`（[第 104–139 行](https://github.com/sunbjt/book-llm/blob/main/R/distillation.R#L104-L139)）：基于 `tokenizers.bpe` C++ 分词器直接返回真实学生词表 ID 与覆盖率 `M`（复现 `01b_student_project.py` 的 ID 聚合与坏符号拦截）。
+
+在全量训练中，`02_train.R` 还利用 `future::plan(multisession, workers = 2)` 构造 `async_arrow_generator`，在 GPU 消化第 $i$ 个 Arrow 分块时后台提前解码第 $i+1$ 个分块，避免主循环卡在磁盘与 R 列表展平上。
+
+### 蒸馏消融实验与剖析
+
+独立脚本 [toy_ch12_distillation.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch12_distillation.R) 跑通了四项闭环验证：跨词表字符偏移投影聚合、各 $K$ 值覆盖率曲线实测、与 `02_train.R` 同构的 `arrow::write_feather` / `read_feather` 落盘读回校验，以及 25 轮 Toy 学生软硬蒸馏消融。
+
+```{r}
+#| label: ch12-distill-toy
+#| message: false
+#| warning: false
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/distillation.R")
+source("R/plot_theme.R")
+library(arrow)
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 准备 Toy BPE 词表与序列数据集
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch12_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+ds <- BinDataset(bin_file, seq_len = 32L)
+
+# 2. 用“我非常喜欢苹果汁”端到端验证非对称词表对齐
+t_tokens <- c("我", "非常", "喜欢", "苹果汁")
+s_tokens <- c("我", "非", "常", "喜欢", "苹果", "汁")
+
+teacher_topk <- list(
+  list(tokens = c("非常", "很", "特别", "十分"),               probs = c(0.45, 0.25, 0.15, 0.08)),
+  list(tokens = c("喜欢", "开心", "高兴", "喜爱"),               probs = c(0.50, 0.20, 0.12, 0.08)),
+  list(tokens = c("苹果汁", "苹果", "喝果汁", "橘子汁", "香蕉"), probs = c(0.40, 0.25, 0.15, 0.10, 0.05))
+)
+
+stu_reencode <- function(txt) {
+  switch(txt,
+    "非常"   = c("非", "常"),
+    "特别"   = c("特", "别"),
+    "十分"   = c("十", "分"),
+    "苹果汁" = c("苹果", "汁"),
+    "喝果汁" = c("喝", "果", "汁"),
+    "橘子汁" = c("橘", "子", "汁"),
+    txt
+  )
+}
+
+aligned_sample <- build_student_sample_toy(t_tokens, teacher_topk, s_tokens, stu_reencode)
+
+cand_texts <- c("神经网络模型", "神经网络算法", "深度学习方法", "卷积网络结构", "")
+cand_probs <- c(0.42, 0.25, 0.14, 0.08, 0.03)
+proj_res <- project_teacher_topk_toy(cand_texts, cand_probs, 0L, tokenizer, top_k = 8L)
+cat(sprintf(
+  "\nToy BPE ID 聚合校验 (off=0): 5 条候选原概率 %.2f -> 合并 ID=%d 概率 %.2f, Coverage M=%.4f\n",
+  sum(cand_probs), proj_res$ids[1], proj_res$probs[1], proj_res$coverage
+))
+
+# 3. 训练 4 层 Toy 教师，统计 Top-1..Top-32 覆盖率与存储权衡
+teacher <- CausalLM(toy_vocab, dim = 96L, n_layers = 4L, n_heads = 4L, max_seq_len = 32L)
+x_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$y))
+
+opt_t <- optim_adamw(teacher$parameters, lr = 4e-3)
+teacher$train()
+for (ep in seq_len(25L)) {
+  opt_t$zero_grad()
+  out <- teacher(list(x = x_all, y = y_all))
+  out$loss$backward()
+  opt_t$step()
+}
+teacher$eval()
+
+with_no_grad({
+  t_probs <- nnf_softmax(teacher(list(x = x_all))$logits, dim = 3L)
+  tk <- torch_topk(t_probs, k = 16L, dim = 3L)
+  topk_probs_t <- tk[[1]]
+  topk_ids_t   <- tk[[2]]
+
+  ks <- c(1L, 4L, 8L, 16L, 32L)
+  cov_df <- do.call(rbind, lapply(ks, function(k_val) {
+    cov_k <- torch_topk(t_probs, k = k_val, dim = 3L)[[1]]$sum(dim = 3L)
+    data.frame(
+      K = factor(paste0("Top-", k_val), levels = paste0("Top-", ks)),
+      median_cov = as.numeric(torch_median(cov_k)$item()),
+      storage_ratio = k_val / 16.0
+    )
+  }))
+})
+
+# 4. 对比三种蒸馏权重 alpha = 1.0 / 0.4 / 0.0
+batch_target <- list(
+  y_hard     = y_all,
+  loss_mask  = torch_ones_like(y_all, dtype = torch_bool()),
+  topk_ids   = topk_ids_t,
+  topk_probs = topk_probs_t
+)
+
+run_student <- function(alpha_val, epochs = 25L) {
+  torch_manual_seed(123)
+  stu <- CausalLM(toy_vocab, dim = 48L, n_layers = 2L, n_heads = 4L, max_seq_len = 32L)
+  opt <- optim_adamw(stu$parameters, lr = 4e-3, weight_decay = 0.01)
+  loss_fn <- distill_loss_fn(alpha = alpha_val, temp = 1.0)
+  for (ep in seq_len(epochs)) {
+    stu$train()
+    opt$zero_grad()
+    logits <- stu(list(x = x_all))$logits
+    ls <- loss_fn(logits, batch_target)
+    ls$total$backward()
+    nn_utils_clip_grad_norm_(stu$parameters, max_norm = 1.0)
+    opt$step()
+  }
+  stu$eval()
+  with_no_grad({
+    logits <- stu(list(x = x_all))$logits
+    ls <- loss_fn(logits, batch_target)
+    acc <- as.numeric((logits$argmax(dim = 3L) == y_all)$to(dtype = torch_float32())$mean()$item())
+  })
+  data.frame(
+    alpha = alpha_val,
+    KL_Loss = round(ls$kl$item(), 4),
+    CE_Loss = round(ls$ce$item(), 4),
+    Top1_Acc = round(acc * 100, 2)
+  )
+}
+
+toy_ablation <- do.call(rbind, list(run_student(1.0), run_student(0.4), run_student(0.0)))
+```
+
+```{r}
+#| label: tbl-ch12-align
+#| tbl-cap: "“我非常喜欢苹果汁”端到端非对称词表对齐逐位输出"
+#| echo: false
+knitr::kable(
+  aligned_sample,
+  col.names = c("步序", "输入", "目标", "字符位", "教师步", "词内偏移", "对齐后 Top-K 软标签", "覆盖率 M", "有效掩码"),
+  row.names = FALSE, align = c("c", "c", "c", "c", "c", "c", "l", "r", "c")
+)
+```
+
+```{r}
+#| label: tbl-ch12-ablation
+#| tbl-cap: "25 轮 Toy 学生在不同蒸馏权重 alpha 下的 KL、CE 与精确命中率对比"
+#| echo: false
+knitr::kable(
+  toy_ablation,
+  col.names = c("硬标签权重 alpha", "KL 损失", "CE 损失", "Next-Token Top-1 命中 (%)"),
+  row.names = FALSE, align = c("c", "r", "r", "r")
+)
+```
+
+把这组 Toy 实测结果拆开看就很有味道：一方面，`alpha = 0.4`（`0.6 KL + 0.4 CE`）确实把学生对教师软分布的 `KL_Loss` 压低到了三组最低的 `1.2302`；但另一方面，小容量学生（`dim = 48, 2 层`）的硬标签下一词精确命中率却从纯 CE 基线的 `77.42%` 滑落到 `74.46%`（而完全撤掉硬监督锚点 `alpha = 0.0` 更跌至 `69.35%`）。这种“KL 拟合更好、精确命中反而微降”的微观信号，恰好预演了全量实验的宏观结局。
+
+```{r}
+#| label: fig-ch12-topk-tradeoff
+#| fig-cap: "不同 Top-K 截断宽度下的中位覆盖率与 Arrow 相对存储开销权衡"
+#| fig-width: 7.8
+#| fig-height: 4.2
+#| echo: false
+ggplot(cov_df, aes(x = K, y = median_cov * 100, group = 1)) +
+  geom_col(aes(fill = K == "Top-16"), width = 0.56, show.legend = FALSE) +
+  geom_text(
+    aes(label = sprintf("%.1f%%\n(%.2fx 存储)", median_cov * 100, storage_ratio)),
+    vjust = -0.25, size = 3.2, lineheight = 0.9
+  ) +
+  scale_fill_manual(values = c("FALSE" = "#94a3b8", "TRUE" = "#2563eb")) +
+  scale_y_continuous(limits = c(0, 105), expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    title = "Top-K 软标签截断的收益递减曲线（Toy 教师实测）",
+    subtitle = "从 Top-8 到 Top-16 继续吃进长尾质量，而扩大到 Top-32 存储翻倍但覆盖率增益有限",
+    x = "截断保留候选数 K",
+    y = "中位概率覆盖率 M (%)"
+  ) +
+  theme_stat_lab()
+```
+
+## 实验复盘与负结果分析
+
+### 全量蒸馏掉分负结果
+
+在 `stat-llm-lab` 的全量实验中，团队用上述管线在 800MB 原始 JSONL 语料上对 `Qwen3.5-0.8B` 跑了约 5 至 8 小时的阶段 A 离线推理与阶段 B 投影落盘，随后在 R 端以 `alpha = 0.4`（`0.4 CE + 0.6 KL`）完成 2 个 epoch 的 15M 学生模型蒸馏训练。同时需要注意实验严谨性边界：蒸馏管线将每篇不足 512 长度的文档独立截断，而不再像第 3 章那样把多篇短文档拼接打包为连续 512 流，因此对比基准是“同一套文档切分方式下移除 KL 项退化的 Causal LM”。
+
+对比未加蒸馏的退化 Causal LM，软标签蒸馏没有拉高学生成绩，反而在四个核心评测大类上整体回落（见 @fig-ch12-distill-negatives）：
+
+- 对抗鲁棒性：从 `34%` 跌至约 `22%`（`-12pt`，全榜最大跌幅）；
+- 知识记忆：从 `45%` 跌至约 `35%`（`-10pt`）；
+- 记忆召回：从 `28%` 跌至约 `22%`（`-6pt`）；
+- 语言理解：从 `35.5%` 跌至约 `32%`（`-3.5pt`）。
+
+```{r}
+#| label: fig-ch12-distill-negatives
+#| fig-cap: "stat-llm-lab 全量软蒸馏（0.4 CE + 0.6 KL）相对退化 Causal 基线的掉分实录"
+#| fig-width: 8.4
+#| fig-height: 4.5
+#| echo: false
+neg_df <- data.frame(
+  category = factor(
+    rep(c("对抗鲁棒性", "知识记忆", "记忆召回", "语言理解"), each = 2),
+    levels = c("对抗鲁棒性", "知识记忆", "记忆召回", "语言理解")
+  ),
+  variant = factor(
+    rep(c("退化 Causal LM 基线", "0.4 CE + 0.6 KL 软蒸馏"), times = 4),
+    levels = c("退化 Causal LM 基线", "0.4 CE + 0.6 KL 软蒸馏")
+  ),
+  score = c(34.0, 22.0, 45.0, 35.0, 28.0, 22.0, 35.5, 32.0)
+)
+
+drop_df <- data.frame(
+  category = factor(c("对抗鲁棒性", "知识记忆", "记忆召回", "语言理解"),
+                    levels = c("对抗鲁棒性", "知识记忆", "记忆召回", "语言理解")),
+  y_pos = c(41.0, 52.0, 35.0, 42.5),
+  label = c("-12pt", "-10pt", "-6pt", "-3.5pt")
+)
+
+ggplot(neg_df, aes(x = category, y = score, fill = variant)) +
+  geom_col(position = position_dodge(width = 0.65), width = 0.58) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", score)),
+    position = position_dodge(width = 0.65),
+    vjust = -0.35, size = 3.2
+  ) +
+  geom_text(
+    data = drop_df,
+    aes(x = category, y = y_pos, label = label),
+    inherit.aes = FALSE,
+    color = "#b91c1c", fontface = "bold", size = 3.6
+  ) +
+  scale_fill_manual(values = c("退化 Causal LM 基线" = "#3b82f6", "0.4 CE + 0.6 KL 软蒸馏" = "#f97316"), name = NULL) +
+  scale_y_continuous(limits = c(0, 56), expand = expansion(mult = c(0, 0.04))) +
+  labs(
+    title = "软标签蒸馏负结果复盘：全维度评测得分回落",
+    subtitle = "15M 小模型难以内化 0.8B 教师分布，平滑化反而削弱了精确匹配与抗干扰能力",
+    x = "评测大类",
+    y = "准确率 (%)"
+  ) +
+  theme_stat_lab()
+```
+
+### 掉分根因与适用边界
+
+把工程日志和统计性质放在一起看，这次负结果主要由四个因素叠加造成：
+
+1. 分布平滑化打击精确判别：知识记忆与干扰项甄别高度依赖模型对唯一正确事实词元输出尖锐的置信度峰值；`0.6` 权重的 KL 损失强行把学生输出拉向教师在通用语料上的温和分布（大量近义词分摊概率质量），削弱了答题时对真值的果断锁死。
+2. 短文本与教师“长思考链”风格错配：本项目送去蒸馏的合成语料多为 400 字以内的短文本，而教师选用的 Qwen 模型原生带有强烈的思考链（Chain-of-Thought）及大量推导符号的长句续写习惯。当教师用“想铺开写带符号长推理链”的概率分布去标注本身精简的 400 字短句时，软标签里夹杂了大量思维展开符号与长句过渡偏置；学生只有 15M 容量与短窗口，既学不来完整的长思考链，反被这些风格噪音拖累了对短句直接事实的记忆。
+3. 参数容量鸿沟（53 倍悬殊）：教师 `Qwen3.5-0.8B` 约 `800 M` 参数与我们的 `15.08 M` 学生相差 50 余倍。在严重受限的表达瓶颈下，迫使小模型在全句每个位置同时拟合 16 个高频候选，反而挤占了原本能靠硬标签记住的核心事实容量。
+4. 跨词表前缀对位损耗：虽然字符区间映射能做到语义不偏移，但许多高频多字中文词组在教师词表中是一个整体，落到学生小词表首子词后仍会伴随前缀信息折叠，不可避免地带入局部覆盖损失（$M < 1$）。
+
+::: {.callout-important}
+## 什么时候才该启用跨词表软蒸馏？
+如果师生词表高度同源、学生规模达到教师的 10%–30%（例如 `7B -> 1.5B`），且语料篇幅与思维风格与教师分布匹配，在垂直领域指令微调或长思考链数据上的软蒸馏通常稳定有效；反之，若让 `15M` 极小底座在 400 字以内的短文本上跨词表吞下带长思考链偏好的几十倍大模型分布，保留纯粹高密度打包预训练（`Causal LM` / `Contrastive`）反而性价比更高。
+:::

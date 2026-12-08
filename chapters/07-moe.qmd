@@ -1,0 +1,259 @@
+# MoE 混合专家模型 {#sec-moe}
+
+在前两章里，我们把标准 Causal LM 拆进了原生 `torch` 循环，并用 GQA 与 KV Cache 把自回归推理期的显存和计算压了下来。但回到“智力上限”本身：如果还想在不让每个词元计算量成倍暴涨的前提下，给模型塞进更大的知识容量，只靠单一稠密 FFN 已经不够用了。
+
+本章复现了原仓库 `moe/` 目录下的 DeepSeek-MoE 风格混合专家架构（约 27.95 M 参数）。这套模型在全书 1300 道客观评测中以 `30.46%` 夺得五类模型第一名，同时它也提供了一个非常有意思的系统工程反例：在小模型 GPU 训练中，“故意多算一遍”的稠密计算反而比传统的稀疏切片快得多。
+
+## 统计直觉与问题提出
+
+### 共享与路由双轨设计
+
+标准 Transformer 里，每个词元无论它是“的”“。”还是“贝叶斯定理”，都必须穿过同一个宽大的 SwiGLU FFN。如果想把总参数翻倍，每个词元的前向浮点运算量（FLOPs）也得跟着翻倍。
+
+混合专家模型（Mixture of Experts, MoE）的直觉很朴素：把原本一整个大 FFN 拆成 $E$ 个更小的“专家网络”（例如 $E = 4$），在入口处放一个轻量级门控打分器（Router），每次只挑选得分最高的 $K$ 个专家（例如 $K = 1$）来处理当前词元。
+
+但如果所有专家都完全依赖路由动态分配，很快就会暴露出一个冗余浪费：高频标点、基础虚词和通用句法是每句话都离不开的“公共基础设施”，如果仅靠路由专家去学，4 个专家就得各自重复学一遍“的”“了”“。”怎么接，浪费宝贵的专用容量。
+
+为此，DeepSeek-MoE 提出并被本实验采纳的解法是“共享 + 路由”双轨非对称设计：
+
+- Shared Expert（共享专家）：不参与门控评分，所有词元无条件全量通过，专门兜底通用语法、标点与基础常识；
+- Routed Experts（路由专家）：宽度约为共享专家的一半，通过门控只选 Top-K 激活，专门负责特定领域的语义与逻辑特化。
+
+需要澄清一个常见的工业误解：MoE 省的是训练与推理时“单个词元的计算次数（FLOPs）”，并没有减少“部署模型所需的总物理显存字节数”（多出来的专家权重依然要装进显存，只是在多卡分布式集群中可以把不同专家拆放到不同显卡上降低单卡要求）。
+
+### 路由坍塌的马太效应
+
+如果放任门控网络自由训练而不施加任何均衡约束，MoE 几乎必定发生统计学上的“马太效应”坍塌（Routing Collapse）：
+
+1. 训练初期权重略有随机起伏，假设 1 号专家偶尔多抢到了几个简单词元，它收到的梯度更新就比别人多、拟合得更快；
+2. 越快收敛，门控网络给它的打分就越高，导致越来越多词元涌向 1 号专家；
+3. 其余 2、3、4 号专家长期分不到样本，参数几乎停在随机初始化原地不动，整个 4 专家 MoE 最终退化成一个只有 1 个小专家干活的残缺模型。
+
+### 稠密计算反超稀疏切片
+
+在大型千亿 MoE 中，工程上常用 `nonzero` 按路由索引把词元拆成不同子批次分别送给对应专家。但在本实验室 $D = 320$ 的小模型尺度上，单层专家的矩阵乘法本身极快，一旦调用 `torch_nonzero()` 做动态稀疏切片，就会强制 GPU 停下流水线等待 CPU 同步回传切片索引与长度。
+
+因此原仓库做了一个看似反直觉却极为高效的工程折中：让全部 4 个路由专家都在整个 `[N, D]` 矩阵上做一次全量稠密前向计算，然后乘上稀疏散射出的 `dense_weights` 矩阵（未被选中的专家权重为 $0$，直接抹除），并配合原地加法 `$add_()` 避免产生垃圾回收碎片。虽然多算了部分乘法，却换来了零同步阻塞的 GPU 连续流水线。
+
+## 核心数学与架构图解
+
+### 门控与负载均衡公式
+
+设展平后的输入批次共有 $N = B \times S$ 个词元，第 $n$ 个词元向量为 $\mathbf{x}_n \in \mathbb{R}^D$。门控线性层输出路由对数几率并经 Softmax 归一化得到概率分布 $\mathbf{p}_n \in \mathbb{R}^E$：
+
+$$
+\mathbf{p}_n = \text{Softmax}(\mathbf{x}_n \mathbf{W}_{\text{router}})
+$$
+
+选取概率最大的前 $K$ 个专家索引集合 $\mathcal{T}_n = \text{TopK}(\mathbf{p}_n, K)$，并在集合内重新归一化作为专家输出加权系数 $g_{n, i}$。于是双轨 MoE 层的输出为：
+
+$$
+\mathbf{y}_n = \text{Expert}_{\text{shared}}(\mathbf{x}_n) + \sum_{i \in \mathcal{T}_n} \frac{p_{n, i}}{\sum_{j \in \mathcal{T}_n} p_{n, j}} \cdot \text{Expert}_i(\mathbf{x}_n)
+$$
+
+为了防止路由器坍塌，我们在每层引入负载均衡辅助损失（Auxiliary Load Balancing Loss）：
+
+$$
+L_{\text{aux}} = \alpha \cdot E \sum_{i=1}^{E} f_i \cdot P_i
+$$
+
+其中 $\alpha$ 为平衡系数（原仓库取 `0.01`），$E$ 为路由专家总数，两个统计量分别刻画客观分配与主观打分：
+
+- 实际分发比例 $f_i = \frac{1}{N K} \sum_{n=1}^N \mathbb{I}(i \in \mathcal{T}_n)$：第 $i$ 个专家在本批次中实际分到的词元占比（离散计数不可微）；
+- 平均路由概率 $P_i = \frac{1}{N} \sum_{n=1}^N p_{n, i}$：门控网络赋予第 $i$ 个专家的均值概率（对门控参数 $\mathbf{W}_{\text{router}}$ 连续可微）。
+
+在 $\sum_i f_i = 1$ 与 $\sum_i P_i = 1$ 约束下，由柯西-施瓦茨不等式可知，当且仅当所有专家完全均匀分配（$f_i = P_i = 1/E$）时，$L_{\text{aux}}$ 取得理论最小值 $\alpha$。一旦某个专家被过度偏爱（$f_i$ 与 $P_i$ 同时偏大），乘积惩罚项便会立刻把门控梯度拉向均匀分布。
+
+### 双轨稠密计算数据流
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-moe-dual-track
+%%| fig-cap: "DeepSeek-MoE 风格共享+路由双轨网络与稠密掩码加权融合流"
+flowchart TD
+  X(["输入隐状态<br/>x_flat: [N, D]"]) --> RT["Router 线性打分 + Softmax<br/>[N, E]"]
+  RT --> TOPK["Top-K 筛选与局部归一化"]
+  TOPK --> AUX(["辅助损失 L_aux<br/>alpha * E * sum(f_i * P_i)"])
+  TOPK --> SCAT["scatter 生成稀疏权矩阵<br/>dense_weights: [N, E]"]
+
+  X --> E1["路由专家 1..E<br/>窄隐层 dim_hidden_routed"]
+  SCAT --> MUL(("逐列加权<br/>未选中项乘 0"))
+  E1 --> MUL
+
+  X --> SH["共享专家 Shared Expert<br/>全宽 dim_hidden"]
+  MUL --> ADD(("原地累加 add_<br/>输出 [B, S, D]"))
+  SH --> ADD
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.4px,color:#0f172a;
+  classDef gate fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef shared fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef warn fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+
+  class X io
+  class RT,TOPK,SCAT,E1,MUL,ADD gate
+  class SH shared
+  class AUX warn
+```
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/moe_model.R`（对应原仓库 `moe/moe_model.R` 与 `diagnose_routing.R`），完整对照实验脚本见 `scripts/toy_ch07_moe.R`。
+
+### MoELayer 实现细节
+
+打开 `R/moe_model.R`，有三处工程实现细节值得重点留意：
+
+1. 非对称专家隐层宽度：`shared_expert` 沿用第 6 章的 `64` 倍数对齐宽度（`dim * 8 / 3` 向上对齐至 `896`），而每个 `routed_expert` 设为减半宽度（`dim * 4 / 3` 向上对齐至 `448`）。
+2. `nnf_one_hot()` 零循环统计频次：在计算 $f_i$ 时，对离散索引 `routing_indices`（形状 `[N, top_k]`）直接做 `nnf_one_hot(..., num_classes = num_experts)$sum(dim = c(1L, 2L))`，完全避免在 R 层写 `for` 循环统计计数。
+3. 原地加法防内存碎片：`final_output$add_(expert_out * weight_i)` 原地修改张量内存，大幅减轻 R torch 频繁创建临时张量触发的垃圾回收（GC）停顿。
+
+### 辅助损失对照实验
+
+下面我们在 CPU 上构造两组完全相同的 Toy MoE 模型（`num_experts = 4, top_k = 1`），并人为给 1 号专家施加 `0.35` 的初始偏置以模拟早期“马太效应”倾斜，然后分别在关闭（`aux_coef = 0.0`）和开启（`aux_coef = 0.2`）辅助损失下各训练 40 步，调用 `diagnose_moe_balance()` 对比路由分布：
+
+```{r}
+#| label: ch07-moe-ablation
+source("R/config.R")
+source("R/count_parameters.R")
+source("R/moe_model.R")
+
+# 1. Full 规格 MoE 参数规模核验
+full_hp <- get_lab_hparams("full")
+m_full <- MoELM(
+  vocab_size = full_hp$vocab_size, dim = full_hp$dim, n_layers = full_hp$n_layers,
+  n_heads = full_hp$n_heads, max_seq_len = full_hp$seq_len,
+  n_kv_heads = 2L, num_experts = 4L, top_k = 1L, aux_coef = 0.01, multiple_of = 64L
+)
+cat("Full 规格 MoE 参数量: ")
+count_parameters(m_full)
+
+# 2. 路由倾斜 vs 均衡对照实验
+make_biased_toy_moe <- function(aux_coef) {
+  torch_manual_seed(7)
+  m <- MoELM(
+    vocab_size = 128L, dim = 48L, n_layers = 2L, n_heads = 4L,
+    max_seq_len = 32L, n_kv_heads = 2L, num_experts = 4L, top_k = 1L,
+    aux_coef = aux_coef, multiple_of = 16L
+  )
+  invisible(with_no_grad({
+    for (i in seq_along(m$layers)) {
+      m$layers[[i]]$moe$router$weight[1, ]$add_(0.35)
+    }
+  }))
+  m
+}
+
+x_toy <- torch_randint(1L, 128L, size = c(8L, 24L), dtype = torch_long())
+y_toy <- torch_randint(1L, 128L, size = c(8L, 24L), dtype = torch_long())
+
+run_moe_probe <- function(aux_coef, steps = 40L) {
+  m <- make_biased_toy_moe(aux_coef)
+  opt <- optim_adamw(m$parameters, lr = 8e-3)
+  for (s in seq_len(steps)) {
+    m$train()
+    opt$zero_grad()
+    out <- m(list(x = x_toy, y = y_toy))
+    out$loss$backward()
+    opt$step()
+  }
+  df <- diagnose_moe_balance(m, x_toy)
+  df$setting <- if (aux_coef == 0) "关闭辅助损失 (alpha = 0)" else "开启辅助损失 (alpha = 0.2)"
+  df
+}
+
+df_ablation <- rbind(run_moe_probe(0.0), run_moe_probe(0.2))
+```
+
+```{r}
+#| label: tbl-ch07-moe-ablation
+#| tbl-cap: "辅助负载均衡损失开关前后各层专家路由比例 (%)"
+#| echo: false
+knitr::kable(
+  df_ablation[, c("setting", "layer", "expert", "pct", "status")],
+  col.names = c("实验配置", "层号", "专家编号", "占比 (%)", "均衡状态"),
+  row.names = FALSE, align = c("l", "c", "c", "r", "c")
+)
+```
+
+把这两组对照数据画成柱状图，负载均衡损失的纠偏效果非常清楚：
+
+```{r}
+#| label: fig-ch07-aux-ablation
+#| fig-cap: "负载均衡辅助损失对照：关闭时发生严重倾斜，开启后恢复均匀分工"
+source("R/plot_theme.R")
+
+df_ablation$layer_label <- paste0("Layer ", df_ablation$layer)
+df_ablation$expert_label <- paste0("E", df_ablation$expert)
+
+ggplot(df_ablation, aes(x = expert_label, y = pct, fill = setting)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  geom_hline(yintercept = 25, linetype = "dashed", color = "gray40") +
+  facet_wrap(~ layer_label) +
+  scale_fill_manual(values = c("关闭辅助损失 (alpha = 0)" = "#dc2626",
+                               "开启辅助损失 (alpha = 0.2)" = "#0284c7")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "MoE 辅助损失防路由坍塌对照实验",
+    subtitle = "虚线为 4 专家理想均匀占比 (25%)；无辅助损失时 E1 抢占超过 50% 词元",
+    x = "路由专家编号",
+    y = "Token 分配占比 (%)",
+    fill = NULL
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 全量 8 层模型的路由体检实录：
+   在 `stat-llm-lab` 全量训练（`B = 64, S = 512, num_experts = 4, top_k = 1, aux_coef = 0.01`）结束后，运行 `diagnose_routing.R` 对 8 层网络的抽样检查显示，每一层都稳定保持在 `[OK]` 均衡区间（最低 `14.1%`、最高 `34.4%`），未出现任何层坍塌。下面直接用记录在原仓库实验日志中的真实 8 层数据重绘分布热力图：
+
+```{r}
+#| label: fig-ch07-real-routing
+#| fig-cap: "stat-llm-lab 全量 8 层 MoE 模型实测路由分布（B=64, S=512，全部判定为 OK）"
+real_routing <- data.frame(
+  layer = rep(paste0("Layer ", 1:8), each = 4),
+  expert = rep(paste0("E", 1:4), times = 8),
+  pct = c(
+    24.3, 22.2, 24.5, 29.0,
+    25.5, 22.1, 21.9, 30.5,
+    26.3, 23.3, 24.6, 25.8,
+    22.6, 22.6, 28.1, 26.6,
+    24.6, 31.1, 22.6, 21.7,
+    14.1, 22.4, 31.3, 32.2,
+    19.5, 27.4, 34.4, 18.6,
+    19.1, 27.4, 26.1, 27.5
+  )
+)
+real_routing$layer <- factor(real_routing$layer, levels = rev(paste0("Layer ", 1:8)))
+
+ggplot(real_routing, aes(x = expert, y = layer, fill = pct)) +
+  geom_tile(color = "white", linewidth = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", pct)), size = 3.5, color = "#0f172a") +
+  scale_fill_gradient2(low = "#fee2e2", mid = "#e0f2fe", high = "#38bdf8", midpoint = 25) +
+  theme_stat_lab(base_size = 12) +
+  theme(legend.position = "right") +
+  labs(
+    title = "全量 8 层 MoE 实测路由分布热力图",
+    subtitle = "4 专家理论均匀线为 25.0%，全部 8 层均处于 [OK] 均衡区间",
+    x = "路由专家",
+    y = NULL,
+    fill = "占比 (%)"
+  )
+```
+
+2. 自然涌现的专家分工现象（`RoutingStatistics.R`）：
+   从全量语料中随机抽取 1000 条文本观察 4 个路由专家接管的词元分布，结果显示专家之间确实分化出了截然不同的职责——1 号与 4 号专家更偏向吸收实体语义与逻辑词汇，而 2 号与 3 号专家更多承接语法连接词与标点符号。
+3. 评测排名第一但收益受限于语料规模：
+   受益于共享+路由双轨带来的更大有效参数容量（`27.95 M`），MoE 模型在 1300 道基准评测中取得 `30.46%`（`396 / 1300`），位列五类模型第一，在需要多步上下文归纳的“指代消解”（`55.0%` vs Causal LM `40.0%`）和“歧义消解”（`42.5%` vs `32.5%`）上优势显著。但受限于总语料规模与 1 小时的训练预算，3 个 Epoch 训练时间比标准 Causal LM 多出约 15 分钟，总分提升幅度相对克制。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/moe_model.R` | `MoEExpert`、`MoELayer`、`MoELM` 与路由诊断函数 | `moe/moe_model.R`、`diagnose_routing.R` |
+| `scripts/toy_ch07_moe.R` | 参数统计与辅助损失防坍塌独立对照脚本 | — |

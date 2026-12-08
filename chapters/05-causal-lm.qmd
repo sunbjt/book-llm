@@ -1,0 +1,316 @@
+# 标准 Causal LM 训练 {#sec-causal-lm}
+
+第一部分为我们铺平了两条道路：第 1~2 章打磨好了控制变量的现代 Transformer 原子积木，第 3~4 章则把双路合成语料清洗、审计并压进了 2 字节对齐的二进制流。现在正式进入第二部分——在标准自回归框架下跑通全流程的预训练（Pretrain）、监督微调（SFT）与采样推理。
+
+本章构建的 `CausalLM`（15.08 M 参数）不仅是全书第一个端到端可用的语言模型，还将作为后续 GQA、MoE 以及所有潜空间实验架构的基准对照线（Baseline）。
+
+## 统计直觉与问题提出
+
+### 为什么需要两阶段训练？
+
+很多刚接触 LLM 的读者会问：既然微调问答集已经包含了“问题 + 回答”，为什么不能跳过海量语料的预训练，直接用问答数据从零训一个对话模型？
+
+从统计估计的角度看，如果跳过预训练直接做监督微调（SFT），仅有几千条问答对的微调集根本无法覆盖中文语法结构、实体关系与基础逻辑规律，模型最多只能机械记住有限几句套话，遇到稍微换个问法的新问题就会彻底失灵。因此现代 LLM 普遍采用“预训练 + 微调”的两阶段分工：
+
+1. 预训练（无监督续写）：在 800 MB 通用与专业语料上学习联合概率分布，把语言流畅度、事实知识与句法结构压进 15M 权重里；但此时的模型只会顺着上文“漫无边际地续写”，不知道何时停止、也不知道用户是在向它提问。
+2. 监督微调（对齐对话格式）：在问答对上训练模型“识别指令意图并生成完整回答”，同时在答案末尾预测 `<EOS>` 结束符，完成从续写器到助手的转变。
+
+### SFT 为何需要损失掩码？
+
+在构造 SFT 训练样本时，我们会把“用户提问”与“助手回答”拼接成同一条序列喂给模型。此时如果像预训练一样对整条序列的所有位置计算交叉熵损失，会带来两个明显负面效应：
+
+- 浪费参数容量去背诵用户提问：测试时提问是由用户输入的，模型根本不需要学会生成各种刁钻的提问文本；
+- 模糊问答边界：把算力平均分摊到提问区域，会稀释模型对回答起始位置、逻辑结构以及结尾 `<EOS>` 停顿点的梯度关注度。
+
+解决办法就是引入布尔向量 `loss_mask`：将提示词区域（Prompt）对应的位置置为 `FALSE`，仅对回答正文及末尾 `<EOS>`（Response）置为 `TRUE`。
+
+### 学习率与采样为何要精调？
+
+训练和推理两端还各有一处容易翻车的工程细节：
+
+- 训练端学习率调度：如果全程使用恒定学习率，前期随机初始化梯度剧烈震荡容易跑飞，后期又无法在损失谷底精细收敛；如果一上来就用单调余弦退火，一旦训练到第 3 轮发现还需继续加训（Stage 2），学习率早已跌到谷底。为此，项目采用了 Warmup-Stable-Decay（WSD）三阶段调度，配合分层学习率（词嵌入层给更温和的学习率 `1e-4` 防止稀疏更新震荡）。
+- 推理端解码采样：如果每一步都用 `argmax` 贪婪挑选概率最高的词，模型极易陷入“数据科学是……数据科学是……”的复读死循环；如果放开纯随机采样又容易胡言乱语。因此必须联用温度缩放、Top-K 截断与滑动窗口重复惩罚。
+
+## 核心数学与架构图解
+
+### WSD 三阶段调度公式
+
+设总训练步数为 $T$，线性预热比例为 $p_w$（如 $0.1$），余弦退火比例为 $p_d$（如 $0.2$），中间稳态阶段占 $1 - p_w - p_d$。记 $T_w = p_w T$、$T_d = p_d T$、$T_s = T - T_w - T_d$，第 $t$ 步（$1 \le t \le T$）的学习率乘子 $\eta(t)$ 定义为：
+
+$$
+\eta(t) =
+\begin{cases}
+\dfrac{t}{T_w}, & t \le T_w \quad (\text{Warmup}) \\[8pt]
+1, & T_w < t \le T_w + T_s \quad (\text{Stable}) \\[8pt]
+\max\!\left(0.1,\; \frac{1}{2}\left[1 + \cos\!\left(\pi \cdot \frac{t - T_w - T_s}{T_d}\right)\right]\right), & t > T_w + T_s \quad (\text{Decay})
+\end{cases}
+$$
+
+下面按原仓库 `img/wsd_multiplier.R` 的设定绘制三阶段曲线（保底乘子设为 $0.1$，防止末期梯度彻底停滞）：
+
+```{r}
+#| label: fig-ch05-wsd-curve
+#| fig-cap: "WSD 三阶段学习率乘子曲线（Warmup 线性爬坡 → Stable 稳态 → Decay 余弦退火至 0.1）"
+source("R/schedulers.R")
+source("R/plot_theme.R")
+
+total_steps <- 2100L
+warmup_pct <- 0.10
+decay_pct <- 0.15
+
+df_wsd <- data.frame(
+  step = seq_len(total_steps),
+  multiplier = vapply(seq_len(total_steps) - 1L, wsd_multiplier, numeric(1),
+                      total_steps = total_steps, warmup_pct = warmup_pct, decay_pct = decay_pct)
+)
+w_end <- total_steps * warmup_pct
+d_start <- total_steps * (1 - decay_pct)
+
+ggplot(df_wsd, aes(x = step, y = multiplier)) +
+  annotate("rect", xmin = -Inf, xmax = w_end, ymin = -Inf, ymax = Inf, fill = "#f59e0b", alpha = 0.08) +
+  annotate("rect", xmin = w_end, xmax = d_start, ymin = -Inf, ymax = Inf, fill = "#0284c7", alpha = 0.08) +
+  annotate("rect", xmin = d_start, xmax = Inf, ymin = -Inf, ymax = Inf, fill = "#dc2626", alpha = 0.08) +
+  geom_line(color = "#0f172a", linewidth = 0.9) +
+  geom_vline(xintercept = c(w_end, d_start), linetype = "dashed", color = "gray50") +
+  annotate("text", x = w_end / 2, y = 1.06, label = "Warmup", color = "#b45309", size = 3.6) +
+  annotate("text", x = (w_end + d_start) / 2, y = 1.06, label = "Stable (100%)", color = "#0369a1", size = 3.6) +
+  annotate("text", x = (d_start + total_steps) / 2, y = 1.06, label = "Decay", color = "#b91c1c", size = 3.6) +
+  coord_cartesian(ylim = c(0, 1.14)) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "WSD 学习率调度器三阶段变化",
+    subtitle = "兼顾前期防震荡、中期充分探索与后期平滑收敛",
+    x = "训练步数 (Step)",
+    y = "学习率乘子"
+  )
+```
+
+### 采样缩放与重复惩罚
+
+推理时设模型在最后位置输出的未归一化得分为 $z_v$，温度为 $T > 0$，近期已生成词元集合为 $\mathcal{H}$，重复惩罚因子为 $\gamma \ge 1$（如 $\gamma = 1.15$）。为保证无论得分正负都能压低重复词元概率，惩罚按符号分支执行：
+
+$$
+z'_v =
+\begin{cases}
+z_v / \gamma, & v \in \mathcal{H} \text{ 且 } z_v > 0 \\
+z_v \cdot \gamma, & v \in \mathcal{H} \text{ 且 } z_v \le 0 \\
+z_v, & v \notin \mathcal{H}
+\end{cases}
+$$
+
+随后仅保留得分最高的 $K$ 个候选词元（其余置 $-\infty$），再经 $\text{Softmax}(z'_v / T)$ 抽样。
+
+### 两阶段训练架构流
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-causal-two-stage
+%%| fig-cap: "Causal LM 从二进制预训练到掩码 SFT 微调与采样推理的两阶段流水线"
+flowchart LR
+  BIN["二进制流 .bin<br/>uint16 全局对齐"] --> DS1["BinDataset<br/>O(1) seek 读取与错位"]
+  DS1 --> LUZ["luz 声明式预训练<br/>分组 AdamW + WSD + 梯度裁剪"]
+  LUZ --> CKPT1(["预训练权重"])
+
+  SFT["问答对 JSONL<br/>Prompt + Response + EOS"] --> DS2["GenerativeSFTDataset<br/>构造布尔 loss_mask"]
+  CKPT1 --> LOOP["原生 torch SFT 循环<br/>仅对回答区域算交叉熵"]
+  DS2 --> LOOP
+  LOOP --> CKPT2(["SFT 对话权重"])
+  CKPT2 --> INF["温度 + Top-K + 重复惩罚<br/>自回归流式生成"]
+
+  classDef data fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef train fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef ckpt fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+
+  class BIN,DS1,SFT,DS2 data
+  class LUZ,LOOP,INF train
+  class CKPT1,CKPT2 ckpt
+```
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/schedulers.R` 与 `R/causal_lm.R`，对应原仓库 `causal_lm/CausalLM_model.R`、`01_pretrain.R`、`02_causal_inference.R`、`03_causal_sft_train.R` 与 `04_causal_sft_inference.R`。完整独立脚本见 `scripts/toy_ch05_causal_lm.R`。
+
+### CausalLM 与边界保护
+
+打开 `R/causal_lm.R`，有三个面向实战的工程细节：
+
+1. 残差缩放初始化：对 `out_proj` 与 `w3` 使用 $\sigma = 0.02 / \sqrt{2L}$ 初始化，保持跨层残差流方差平稳。
+2. 探针预留钩子：`forward()` 原生支持 `output_hidden_states` 与 `logit_lens` 参数，无需修改模型定义即可直接对接第 14 章的可解释性实验。
+3. 空掩码防御：当某个 SFT 样本全部被截断或掩码时，`logits_flat$size(1) == 0`，代码返回 `torch_tensor(0, requires_grad = self$training, device = device)`，防止反向传播图断裂报错。
+
+### luz 预训练实战
+
+下面用第 4 章的示例文本打包成 `SEQ_LEN = 32` 的微缩 `.bin` 流，在 CPU 上通过 `luz` 完成 12 轮预训练（挂接 `wsd_multiplier` 调度器、分组优化器与梯度裁剪回调器）：
+
+```{r}
+#| label: ch05-pretrain-luz
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/schedulers.R")
+source("R/causal_lm.R")
+library(luz)
+library(coro)
+library(jsonlite)
+
+torch_manual_seed(42)
+env <- detect_lab_env()
+
+pretrain_texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+pretrain_texts <- pretrain_texts[nzchar(trimws(pretrain_texts))]
+sft_lines <- readLines("data-sample/ch05_toy_sft.jsonl", warn = FALSE)
+sft_df <- do.call(rbind, lapply(sft_lines, function(l) as.data.frame(fromJSON(l))))
+
+all_texts <- c(pretrain_texts, sft_df$instruction, sft_df$output)
+tmp_dir <- tempfile("ch05_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(all_texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(all_texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+pack_res <- pack_tokens_bin(tokenizer, pretrain_texts, bin_file, block_target = 32L)
+
+pre_ds <- BinDataset(bin_file, seq_len = 32L)
+pre_dl <- dataloader(pre_ds, batch_size = 4L, shuffle = TRUE, drop_last = FALSE)
+
+train_epochs <- 12L
+total_steps <- train_epochs * length(pre_dl)
+pre_losses <- numeric(0)
+
+luz_cb_record <- luz_callback(
+  "record_loss",
+  on_train_batch_end = function() {
+    pre_losses <<- c(pre_losses, as.numeric(ctx$loss[[1]]))
+  }
+)
+
+luz_cb_clip <- luz_callback(
+  "clip_grad",
+  on_backward_end = function() {
+    nn_utils_clip_grad_norm_(ctx$model$parameters, max_norm = 1.0)
+  }
+)
+
+# 注意 max_seq_len = 64L 为后续 SFT 扩展长度预留 RoPE 缓存空间
+fitted <- CausalLM |>
+  setup(
+    loss = function(output, target) output$loss,
+    optimizer = custom_grouped_optim
+  ) |>
+  set_hparams(
+    vocab_size = toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 64L
+  ) |>
+  set_opt_hparams(lr = 3e-3, emb_lr = 1e-3, weight_decay = 0.01) |>
+  fit(
+    data = pre_dl,
+    epochs = train_epochs,
+    callbacks = list(
+      luz_callback_lr_scheduler(
+        torch::lr_lambda,
+        lr_lambda = function(step) wsd_multiplier(step, total_steps, 0.15, 0.25),
+        call_on = "on_train_batch_end"
+      ),
+      luz_cb_record(),
+      luz_cb_clip()
+    ),
+    verbose = FALSE
+  )
+
+cat(sprintf("Toy 二进制块数: %d | Pretrain Batch Loss: %.3f -> %.3f\n",
+            pack_res$blocks, pre_losses[1], mean(tail(pre_losses, length(pre_dl)))))
+```
+
+### SFT 微调与采样推理
+
+接着从 `fitted$model` 热启动权重，加载 8 条问答数据 `data-sample/ch05_toy_sft.jsonl` 并利用 `GenerativeSFTDataset` 构造 `loss_mask`，完成 15 轮微调与提问生成，最后用 `ggplot2` 绘制 Pretrain 与 SFT 两阶段的收敛曲线：
+
+```{r}
+#| label: ch05-sft-and-infer
+model <- fitted$model$to(device = env$device)
+sft_ds <- GenerativeSFTDataset(sft_df$instruction, sft_df$output, tokenizer, max_len = 48L)
+sft_dl <- dataloader(sft_ds, batch_size = 4L, shuffle = TRUE)
+
+sample_item <- sft_ds$.getitem(1L)
+cat(sprintf("SFT 样本 1 | 总长: %d | loss_mask 激活位数 (仅回答+EOS): %d\n",
+            sample_item$x$size(1), as.integer(sample_item$loss_mask$sum()$item())))
+
+sft_opt <- optim_adamw(model$parameters, lr = 3e-3, weight_decay = 0.01)
+sft_losses <- numeric(15L)
+
+for (epoch in seq_len(15L)) {
+  model$train()
+  ep_loss <- 0; nb <- 0L
+  coro::loop(for (batch in sft_dl) {
+    nb <- nb + 1L
+    sft_opt$zero_grad()
+    out <- model(list(
+      x = batch$x$to(device = env$device),
+      y = batch$y$to(device = env$device),
+      loss_mask = batch$loss_mask$to(device = env$device)
+    ))
+    out$loss$backward()
+    nn_utils_clip_grad_norm_(model$parameters, max_norm = 1.0)
+    sft_opt$step()
+    ep_loss <- ep_loss + out$loss$item()
+  })
+  sft_losses[epoch] <- ep_loss / nb
+}
+
+cat(sprintf("SFT Epoch 1 -> 15 平均 Loss: %.4f -> %.4f\n", sft_losses[1], sft_losses[15]))
+
+ans <- generate_causal_text(
+  model, tokenizer,
+  prompt = "什么是贝叶斯定理？",
+  max_new_tokens = 28L, max_seq_len = 48L,
+  temperature = 0.3, top_k = 5L, rep_penalty = 1.1,
+  device = env$device
+)
+cat("提问: 什么是贝叶斯定理？\n回答:", ans, "\n")
+```
+
+```{r}
+#| label: fig-ch05-loss-curves
+#| fig-cap: "Toy Causal LM 预训练（Batch 步）与 SFT 微调（Epoch 轮）损失收敛曲线"
+df_loss <- rbind(
+  data.frame(stage = "Pretrain (Batch Step)", step = seq_along(pre_losses), loss = pre_losses),
+  data.frame(stage = "SFT (Epoch)", step = seq_along(sft_losses), loss = sft_losses)
+)
+df_loss$stage <- factor(df_loss$stage, levels = c("Pretrain (Batch Step)", "SFT (Epoch)"))
+
+ggplot(df_loss, aes(x = step, y = loss, color = stage)) +
+  geom_line(linewidth = 0.9, show.legend = FALSE) +
+  geom_point(size = 1.6, alpha = 0.7, show.legend = FALSE) +
+  facet_wrap(~ stage, scales = "free_x") +
+  scale_color_manual(values = c("#0284c7", "#16a34a")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "Causal LM 两阶段训练损失下降轨迹",
+    subtitle = "Pretrain 建立通用语言表征，SFT 通过 loss_mask 对齐回答与 <EOS> 终止位",
+    x = "迭代步数 / 轮数",
+    y = "交叉熵损失 (Cross-Entropy)"
+  )
+```
+
+## 实验复盘与踩坑实录
+
+1. 全量实验基准表现：
+   在 `stat-llm-lab` 的 800 MB 语料上，15.08 M 参数的 `CausalLM` 完成 3 个 Epoch 预训练耗时约 45 分钟，在 1300 道四选一客观基准测试上的准确率为 `29.54%`（`384 / 1300`，显著高于 25% 随机猜基线）。相比后续潜空间或 MoE 架构，标准 Causal LM 结构简单、无额外超参灵敏度，是全书最稳健的 Baseline。
+2. `luz` 回调器的实例化陷阱与扩展：
+   编写自定义 `luz_callback(...)` 时，它返回的是类生成器而非对象实例，传给 `callbacks = list(...)` 时必须显式加括号调用（如 `luz_cb_clip()`），否则会触发 `Callbacks must have class <LuzCallback> but got <function>` 报错。另外，原仓库 `01_pretrain.R` 保留了 Stage 2 热启动退火回调，当发现 3 个 Epoch 仍未完全收敛时，可通过 `lr_cosine_annealing` 在更低学习率（`1e-4 -> 1e-5`）上无缝续训。
+3. 预训练与 SFT 跨阶段长度扩展的 RoPE 缓存坑：
+   若预训练阶段把 `max_seq_len` 设为 `32` 而 SFT 阶段将 `max_len` 拉长到 `48`，会因为 `RoPE` 预缓存的 `cos_cached` 长度不足而直接报错尺寸不匹配。得益于 `RoPE` 的缓冲区不占可训练参数，预训练初始化模型时把 `max_seq_len` 设成后续 SFT 所需的上限（全量实验统一为 `512`），即可零代价支持下游长序列微调。
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/schedulers.R` | `wsd_multiplier()` 与 `custom_grouped_optim()` | `causal_lm/01_pretrain.R`、`img/wsd_multiplier.R` |
+| `R/causal_lm.R` | `CausalLM`、数据集与采样生成函数 | `causal_lm/CausalLM_model.R`、`01~04_*.R` |
+| `data-sample/ch05_toy_sft.jsonl` | 8 条问答微调示例数据集 | `data/raw/qa_no_think.jsonl` |
+| `scripts/toy_ch05_causal_lm.R` | 第 5 章完整两阶段独立可运行脚本 | — |

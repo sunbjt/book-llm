@@ -1,0 +1,253 @@
+# 对比学习与 InfoNCE {#sec-latent-contrastive}
+
+第 8 章的 LRP 虽然在潜空间显式预测了语义增量 $\Delta \mathbf{H}$，但它的优化目标依然只有交叉熵本身，对潜空间内部的几何距离没有直接约束。
+
+如果我们更进一步，直接把视觉与多模态领域大放异彩的对比学习（InfoNCE）引入 Token 级语言建模——强迫模型在连续向量空间里把“真实下一个词元的向量”拉近、把同批次里的“其他词元向量”推远，会发生什么？
+
+本章对应原仓库的 `latent_contrastive/`（混合损失主力版，15.59 M 参数）与 `pure_infonce/`（纯对比消融对照版）。这套实验拿下了全书 1300 题评测的第二名（`30.23%`，仅次于 MoE 的 `30.46%`），而且在条件逻辑和顺序推理上甩开了所有其他架构。
+
+## 统计直觉与问题提出
+
+### 为何引入对比学习？
+
+标准交叉熵关注的是“正确词元的相对得分要高”，只要输出向量在未归一化内积上能把目标词顶上去即可，对词与词之间的夹角距离和结构排布并没有明确几何约束。
+
+对比学习（Contrastive Learning / InfoNCE）从统计判别几何的角度换了一种约束方式：先把模型预测的未来潜向量与目标词嵌入全部投影到单位超球面上（L2 归一化），然后要求预测向量与真正下一个词的余弦相似度远高于同一批里其他干扰词的相似度。
+
+在连续球面上显式拉开正负样本距离，直觉上会迫使模型学出更具判别力的边界表示——这正是逻辑蕴含、条件判断和歧义消解等任务最需要的几何特性。
+
+### 批内对比的三大陷阱
+
+要把 InfoNCE 直接搬到文本序列上，会立刻撞上三个必须处理的工程与统计陷阱：
+
+1. 全局矩阵的显存爆炸：一个训练批次有 $B = 64$ 条样本、每条长度 $S = 512$，总计 $N = 32{,}768$ 个位置。如果直接算所有词元两两之间的相似度矩阵，$32768 \times 32768$ 单层就要吃掉超过 4 GB 显存，瞬间 OOM。必须改成“按位置隔离”的 `torch_bmm`，只算 `[S, B, B]` 的批内对比矩阵（约 $512 \times 64 \times 64$）。
+2. 假阴性冲突（False Negatives）：在同一批次的第 $s$ 个位置上，样本 1 和样本 7 的真实下一个词很可能恰好都是“的”或“。”。如果不加遮罩，InfoNCE 会把样本 7 的相同词元当成负样本强行推远，把语义空间扯得互相矛盾。
+3. 纯对比缺失全词表校准（`pure_infonce` 的教训）：批内对比每次只和 $B - 1$ 个偶然抽到的负样本比较，并没有遍历整个 $16{,}384$ 词表。如果完全撤掉交叉熵（Pure InfoNCE），模型只学会了在少数随机负样本里找最近邻，整张词表的全局对数几率分布会彻底失调，生成质量肉眼可见地变差。
+
+## 核心数学与架构图解
+
+### InfoNCE 与假阴性掩码
+
+设模型编码器经 `norm_f` 输出隐藏状态 $\mathbf{H} \in \mathbb{R}^{B \times S \times D}$，通过一个三层非线性投影头（Predictor：$D \to 2D \to D \to D$，中间穿插 `RMSNorm` 与 `SiLU`）得到预测潜向量 $\mathbf{P} = f_{\text{pred}}(\mathbf{H})$，同时抽取目标词嵌入 $\mathbf{E} = \text{Emb}(\mathbf{Y})$。
+
+分别对最后一个维度做 $L_2$ 单位化，记 $\hat{\mathbf{p}}_{s, b} = \mathbf{P}_{b, s} / \|\mathbf{P}_{b, s}\|_2$ 与 $\hat{\mathbf{e}}_{s, j} = \mathbf{E}_{j, s} / \|\mathbf{E}_{j, s}\|_2$。在每个序列位置 $s \in \{1,\dots,S\}$ 上，计算样本 $b$ 与批内所有样本 $j \in \{1,\dots,B\}$ 的温度缩放余弦相似度：
+
+$$
+S_{s, b, j} = \frac{\hat{\mathbf{p}}_{s, b}^\top \hat{\mathbf{e}}_{s, j}}{\tau}
+$$
+
+若批内不同样本在位置 $s$ 的真实词元编号完全相同（$Y_{j, s} = Y_{b, s}$ 且 $j \neq b$），则将 $S_{s, b, j}$ 屏蔽为 `-100.0`（使用 `-100` 而非 `-Inf` 可防止整行被屏蔽时 Softmax 出现 `0/0` 数值异常）。随后逐位置 InfoNCE 损失定义为把对角线 $j = b$ 认作正确类别的交叉熵：
+
+$$
+\mathcal{L}_{\text{InfoNCE}} = -\frac{1}{S B} \sum_{s=1}^{S} \sum_{b=1}^{B} \log \frac{\exp(S_{s, b, b})}{\sum_{j=1}^{B} \exp(S_{s, b, j})}
+$$
+
+### 混合损失与余弦退火权重
+
+为了兼顾全词表的生成校准与潜空间的对比几何，总损失采用“InfoNCE + 退火交叉熵安全网”：
+
+$$
+\mathcal{L} = \mathcal{L}_{\text{InfoNCE}} + \alpha(t) \cdot \mathcal{L}_{\text{CE}}
+$$
+
+在原仓库 `latent_contrastive/01_pretrain.R` 中，辅助系数 $\alpha(t)$ 从训练初的 `0.5` 按余弦轨迹平滑退火到末期的 `0.05`——前期靠交叉熵稳住词表全局坐标，后期逐步把主导权交给潜空间对比学习。
+
+### 双路径架构图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-contrastive-arch
+%%| fig-cap: "InfoNCE + CE 混合对比学习架构与双推理路径"
+flowchart TD
+  X(["输入序列 x: [B, S]"]) --> ENC["tok_emb + 8x TransformerBlock + norm_f<br/>输出表征 H: [B, S, D]"]
+  ENC --> PRED["3 层非线性 Predictor<br/>D -> 2D -> D -> D (含 RMSNorm + SiLU)"]
+  PRED --> BMM["逐位置 L2 归一化 + torch_bmm<br/>相似度矩阵 [S, B, B] (含假阴性掩码)"]
+  Y(["目标嵌入 E(y)"]) -.-> BMM
+  BMM --> INFONCE(["InfoNCE Loss"])
+
+  ENC --> CEHEAD["路径 1: H * W_emb^T<br/>常规词表交叉熵路径 (alpha 退火)"]
+  PRED --> COSHEAD["路径 2: 余弦相似度匹配<br/>norm(Pred) * norm(W_emb)^T / tau"]
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.4px,color:#0f172a;
+  classDef core fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef con fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef loss fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+
+  class X,Y io
+  class ENC,PRED core
+  class BMM,COSHEAD con
+  class INFONCE,CEHEAD loss
+```
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/contrastive_model.R`（整合原仓库 `latent_contrastive/contrastive_model.R` 与 `pure_infonce/contrastive_model.R` 的假阴性掩码），完整对比脚本见 `scripts/toy_ch09_contrastive.R`。
+
+### 模型结构关键细节
+
+打开 `R/contrastive_model.R`，有三处工程实现值得对照学习：
+
+1. 规避 R 保留字 `repeat` 的报错坑：在构造跨序列长度扩展的标签张量时，原仓库早期直接写 `labels$repeat(c(S))` 会被 R 解析器当作 `repeat {}` 循环关键字而语法报错。一种写法是加反引号 ``labels$`repeat`(c(S))``，本书中进一步改用语义更清晰的 `$unsqueeze(1L)$expand(c(S, B))` 彻底避开关键字冲突。
+2. 截断目标梯度（`detach_target`）：主力混合方案（`latent_contrastive`）在计算对比相似度时对 `self$tok_emb(y_tokens)` 调用 `$detach()`，防止对比损失把 `tok_emb` 当作“移动靶”拉偏；而在纯对比方案（`pure_infonce`）中则放开了目标嵌入梯度以便单靠对比信号重塑词空间。
+3. 双推理路径接口：`ce_logits(h)` 与 `cosine_logits(h)` 同时支持同一套训练好的权重，便于直接横向对比两条预测路径的效果。
+
+### 混合与纯对比消融
+
+下面核验 Full 规格模型的精确参数量（`15.59 M`），并在 Toy 语料上对比 `Hybrid`（`InfoNCE + CE 0.5->0.05`）与 `PureInfoNCE`（`ce_weight = 0`）的损失演化及相似度矩阵分化效果：
+
+```{r}
+#| label: ch09-contrastive-ablation
+source("R/config.R")
+source("R/count_parameters.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/contrastive_model.R")
+library(coro)
+
+# 1. Full 规格参数量统计
+full_hp <- get_lab_hparams("full")
+m_full <- TokenLatentModel(
+  full_hp$vocab_size, full_hp$dim, full_hp$n_layers, full_hp$n_heads, full_hp$seq_len
+)
+count_parameters(m_full)
+
+# 2. 准备 Toy 语料
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch09_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+
+ds <- BinDataset(bin_file, seq_len = 32L)
+dl <- dataloader(ds, batch_size = 6L, shuffle = TRUE, drop_last = TRUE)
+
+run_ablation <- function(hybrid = TRUE, epochs = 20L) {
+  torch_manual_seed(42)
+  m <- TokenLatentModel(
+    vocab_size = toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L,
+    max_seq_len = 32L, temperature = 0.2, ce_weight = if (hybrid) 0.5 else 0.0
+  )
+  opt <- optim_adamw(m$parameters, lr = 3e-3, weight_decay = 0.01)
+  total_steps <- epochs * length(dl)
+  step_idx <- 0L
+
+  hist <- vector("list", epochs)
+  for (ep in seq_len(epochs)) {
+    m$train()
+    ep_infonce <- 0; ep_ce <- 0; nb <- 0L
+    coro::loop(for (b in dl) {
+      nb <- nb + 1L; step_idx <- step_idx + 1L
+      w_ce <- if (hybrid) ce_weight_cosine(step_idx, total_steps, 0.5, 0.05) else 0.0
+      opt$zero_grad()
+      out <- m(list(x = b$x$x, y = b$y), detach_target = hybrid, cur_ce_weight = w_ce)
+      out$loss$backward()
+      nn_utils_clip_grad_norm_(m$parameters, max_norm = 1.0)
+      opt$step()
+      ep_infonce <- ep_infonce + out$contrastive$item()
+      ep_ce <- ep_ce + out$ce$item()
+    })
+    hist[[ep]] <- data.frame(epoch = ep, infonce = ep_infonce / nb, ce = ep_ce / nb)
+  }
+
+  x_probe <- torch_stack(lapply(1:6, function(i) ds$.getitem(i)$x$x))
+  y_probe <- torch_stack(lapply(1:6, function(i) ds$.getitem(i)$y))
+  m$eval()
+  with_no_grad({
+    out_p <- m(list(x = x_probe, y = y_probe), detach_target = hybrid)
+    sim_mat <- as.matrix(out_p$sim_sample$to(device = "cpu"))
+  })
+  list(history = do.call(rbind, hist), sim_mat = sim_mat)
+}
+
+res_hybrid <- run_ablation(hybrid = TRUE)
+res_pure   <- run_ablation(hybrid = FALSE)
+
+cat(sprintf("Hybrid      末轮 | InfoNCE: %.4f | CE: %.4f\n",
+            tail(res_hybrid$history$infonce, 1), tail(res_hybrid$history$ce, 1)))
+cat(sprintf("PureInfoNCE 末轮 | InfoNCE: %.4f | CE: %.4f\n",
+            tail(res_pure$history$infonce, 1), tail(res_pure$history$ce, 1)))
+```
+
+把 `Hybrid` 模式第 1 个位置的 `[6, 6]` 对比相似度矩阵画成热力图，可以清晰看到对角线正样本被拉高，同时假阴性（相同目标词）被屏蔽至 `-100` 避免冲突：
+
+```{r}
+#| label: fig-ch09-sim-heatmap
+#| fig-cap: "Hybrid 模式位置 1 的批内对比相似度矩阵（对角线为正样本，-100 为假阴性屏蔽）"
+source("R/plot_theme.R")
+
+sim_m <- res_hybrid$sim_mat
+df_sim <- expand.grid(Pred = seq_len(nrow(sim_m)), Target = seq_len(ncol(sim_m)))
+df_sim$Score <- as.vector(sim_m)
+df_sim$Label <- ifelse(df_sim$Score < -50, "FN Mask", sprintf("%.2f", df_sim$Score))
+df_sim$ScoreVis <- pmax(df_sim$Score, -5) # 截断 -100 便于色阶展示常规正负样本对比
+df_sim$Pred   <- factor(paste0("样本 ", df_sim$Pred),   levels = rev(paste0("样本 ", 1:6)))
+df_sim$Target <- factor(paste0("目标 ", df_sim$Target), levels = paste0("目标 ", 1:6))
+
+ggplot(df_sim, aes(x = Target, y = Pred, fill = ScoreVis)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = Label), size = 3.2, color = "#0f172a") +
+  scale_fill_gradient2(low = "#fee2e2", mid = "#f8fafc", high = "#38bdf8", midpoint = 0) +
+  theme_stat_lab(base_size = 11.5) +
+  theme(legend.position = "right") +
+  labs(
+    title = "逐位置 InfoNCE 批内余弦相似度矩阵 (tau = 0.2)",
+    subtitle = "FN Mask 表示同位置撞车的相同词元，避免被错当负样本推远",
+    x = "批内目标样本 (Key)",
+    y = "批内预测样本 (Query)",
+    fill = "Sim / tau"
+  )
+```
+
+## 实验复盘与踩坑实录
+
+1. 纯 InfoNCE 为何会“虚高内聚、全局失调”？
+   从上面 Toy 消融的输出就能嗅出端倪：`PureInfoNCE` 虽然把批内 6 选 1 的对比损失压到了 `0.1638`，但它的全局词表交叉熵（CE Loss）却一路失控飙升至 `44.29`！这是因为没有全词表交叉熵锚定时，自由浮动的嵌入空间只顾着把同批几个样本拉开，彻底打乱了未参与对比的其余词元线性几何结构。这正好解释了原仓库 `pure_infonce/` 里的真实负结果：即便比主力模型多训练 1 个 Epoch，在 1300 道客观评测中准确率仍只有约 `27%`，文本生成肉眼可见地破碎；而加上余弦退火 CE 安全网的 `latent_contrastive` 则稳定拿到 `30.23%`（`393 / 1300`）。
+2. 两路推理路径的优劣分化：
+   原仓库同时对比了 `ce_logits`（线性投影）与 `cosine_logits`（余弦相似度匹配）两种自回归生成路径。实测表明，在自由文本续写阶段，传统的线性交叉熵路径生成连贯度依然显著优于纯余弦匹配路径——说明多任务混合训练时，对比损失最核心的价值在于“在幕后把潜空间几何塑形得更有条理”，而最终词表解码依然适合交给线性头完成。
+3. 逻辑与条件推理的意外爆发：
+   按 `stat-llm-lab` 全量 1300 题的 26 类明细重绘 Contrastive 与 Causal LM 的优势项目对比，结果极具启发性：
+
+```{r}
+#| label: fig-ch09-contrastive-profile
+#| fig-cap: "Contrastive 与 Causal LM 在逻辑判别相关子维度上的准确率对比"
+df_con <- data.frame(
+  task = rep(c("歧义消解", "干扰项识别", "排序顺序", "算术运算", "条件逻辑"), times = 2),
+  model = rep(c("Contrastive (15.59M)", "Causal LM (15.08M)"), each = 5),
+  acc = c(
+    42.5, 36.0, 32.0, 22.5, 20.0,
+    32.5, 28.0, 20.0, 20.0,  2.0
+  )
+)
+df_con$task <- factor(df_con$task, levels = rev(c("歧义消解", "干扰项识别", "排序顺序", "算术运算", "条件逻辑")))
+
+ggplot(df_con, aes(x = task, y = acc, fill = model)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  coord_flip() +
+  scale_fill_manual(values = c("Contrastive (15.59M)" = "#0284c7", "Causal LM (15.08M)" = "#94a3b8")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "InfoNCE 对连续潜空间逻辑判别力的增益",
+    subtitle = "数据来源：stat-llm-lab 1300 题评测实录；条件逻辑从 2% 跃升至 20%",
+    x = NULL,
+    y = "准确率 (%)",
+    fill = NULL
+  )
+```
+
+   在条件逻辑（`20.0%` vs `2.0%`）、排序顺序（`32.0%` vs `20.0%`）以及歧义消解（`42.5%` vs `32.5%`）等高度依赖语义边界清晰度与三段论排斥关系的任务上，InfoNCE 拉开正负表征距离的设计很快见效。下一章我们看第三部分参数结构最复杂的实验：Yann LeCun 提出的 JEPA 世界模型。
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/contrastive_model.R` | `TokenLatentModel`、假阴性掩码、双推理路径与 CE 退火 | `latent_contrastive/*`、`pure_infonce/*` |
+| `scripts/toy_ch09_contrastive.R` | 参数统计与 Hybrid vs Pure InfoNCE 消融实验脚本 | — |

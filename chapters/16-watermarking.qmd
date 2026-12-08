@@ -1,0 +1,301 @@
+# 绿名单水印与假设检验 {#sec-watermarking}
+
+模型服务上线之后，外部拿到一段生成文本，如何在既不公开权重、也不靠人工主观辨认的情况下，给出可复验的统计证据证明“这段文本大概率出自某个指定模型”？
+
+本章整理自 `stat-llm-lab/labs/05_logit_biasing.R`：不修改任何网络参数，只在解码采样时对一半词表做轻度 Logit 偏置，然后对生成序列做单侧二项分布假设检验（实测复现 $Z = 7.0556, p = 8.59 \times 10^{-13}$）。
+
+## 统计直觉与问题提出
+
+### 不改权重如何盖章防伪
+
+把电子签名塞进文本里，最土的办法是在回答末尾偷偷拼一段看不见的 Unicode 零宽字符，或者强制插入固定口癖。这两种手段在工程上毫无防伪力：零宽字符一次纯文本复制粘贴就会被清光，固定口癖则一眼被识破并遭到正则批量删改。
+
+绿名单统计水印（Green-List Logit Biasing，源自 Kirchenbauer 等人）换成了一套结合哈希随机化与二项检验的办法：每次准备生成下一个词时，把刚输出的词元连同厂商私钥放进伪随机哈希，将整张词表对半拆成绿名单和红名单，并给绿名单里所有词的未归一化 Logit 加上常数偏置 $\delta$。当模型本来处于高熵近义词岔路口时，它会优先选出绿名单里的词；文字读起来依旧自然，但持有私钥的审计方重跑哈希后，会发现正常文本应维持在 `50%` 左右的绿名单比例显著升到了 `80%` 以上。
+
+### 硬截断为什么毁掉文风
+
+既然要拉高命中率，能不能干脆把红名单全部屏蔽（`100%` 只准从绿名单选词）？
+
+看一个具体打分例子就知道为什么行不通。假设题干是“今天天气真好，我心情非常”，模型原本打分是 `开心 (3.0)`、`高兴 (2.9)`、`桌子 (0.1)`；而这一步伪随机偏偏把 `开心` 和 `高兴` 扔进了红名单，只把 `桌子` 留在了绿名单：
+
+- 硬屏蔽红名单后，模型只能输出“我心情非常桌子”，语句立刻崩坏；
+- 施加温和软偏置（如 $\delta = 2.0$）后，分数变为 `开心 (3.0)`、`高兴 (2.9)`、`桌子 (2.1)`——只要好词原本显著高于废词，软偏置就不会推废词上位，只在 `开心 (3.0)` 与 `高兴 (2.9)` 这种并列候选之间起作用。
+
+## 核心数学与检验闭环
+
+### 滑动哈希红绿名单划分
+
+为了防止黑客通过统计词频破解静态水印，绿名单必须随着上下文逐字流动。设厂商私钥为 `key`（原仓库设为 `421337L`），当前上下文窗口最后 $k$ 个词元序列为 $\mathbf{c}_{t} = (y_{t-k}, \dots, y_{t-1})$（默认取 $k = 1$）。`get_green_list()` 先构造局部确定性哈希种子：
+
+$$
+s_t = \left| \left(\text{key} + \sum_{j=1}^{k} j \cdot c_{t, j}\right) \bmod 2147483647 \right|
+$$
+
+再以 $s_t$ 驱动伪随机置换，从词表 $\{1, \dots, V\}$ 中无放回抽取出比例 $\gamma = 0.5$ 的子集作为当前步动态绿名单 $G_t$（红名单即补集 $R_t = \mathcal{V} \setminus G_t$）。
+
+### 软偏置与有效缩放关系
+
+`05_logit_biasing.R` 在采样阶段严格遵守先注偏置、再除以温度 $T$ 的顺序：
+
+$$
+\tilde{z}_{t, v} =
+\begin{cases}
+\dfrac{z_{t, v} + \delta}{T}, & v \in G_t \\[6pt]
+\dfrac{z_{t, v}}{T}, & v \in R_t
+\end{cases}
+$$
+
+这里隐含着一个调参关键公式：真正作用在最终 Softmax 概率比上的等效偏置强度是 $\delta_{\text{eff}} = \delta / T$。当原始脚本设置 $\delta = 2.0$ 配合低温 $T = 0.3$ 时，等效推力高达 $\delta_{\text{eff}} = 6.67$；而如果切换成高温 $T = 0.8$ 或 $1.0$，同样 $\delta = 2.0$ 的实际推动力会被稀释为 $2.0$–$2.5$，绿名单命中率也会随温度升高而回落。
+
+### 二项分布单侧假设检验
+
+检验一段待审文本时，必须把用户输入的提示词 `prompt_ids` 与模型生成的续写部分 `gen_ids`（长度 $N$）严格隔离——提示词仅作为前 $k$ 步计算哈希时的前置语境，绝不计入统计分母 $N$，防止人类长提示词的 `50%` 期望稀释模型的显著信号。
+
+在零假设 $H_0$（文本由无水印人类或普通模型写出，每步词元独立且等概率落入任意随机切分的一半词表中）下，绿名单命中总数 $H_{\text{green}}$ 服从二项分布 $B(N, \gamma)$。由中心极限定理，单侧 $Z$ 检验统计量与对应 $p$ 值为：
+
+$$
+Z = \frac{H_{\text{green}} - N\gamma}{\sqrt{N\gamma(1 - \gamma)}}, \qquad
+p = 1 - \Phi(Z)
+$$
+
+当 $Z \ge 2.0$（对应单侧显著性水平 $\alpha \approx 2.28\%$，原仓库针对百词级短文本设定该判定门限）或 $Z \ge 4.0$（严苛线上误报门槛）时，即可拒绝零假设，判定文本携带有统计电子签名。
+
+### 水印注入与检验闭环图
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-watermark-loop
+%%| fig-cap: "不改动模型参数的滑动绿名单水印注入与双样本隔离假设检验闭环"
+%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 20, 'padding': 8}}}%%
+flowchart TB
+    classDef ctx fill:#f8fafc,stroke:#64748b,color:#0f172a
+    classDef gen fill:#eef4fb,stroke:#3b82f6,color:#1e3a8a
+    classDef ver fill:#ecfdf5,stroke:#10b981,color:#065f46
+
+    subgraph HASH["1. 滑动窗口哈希切分"]
+        direction LR
+        C["末尾 k 词元 + 私钥 key"]:::ctx --> H["get_green_list()<br/>保护 RNG 划出 50% 绿名单 Gt"]:::ctx
+    end
+
+    subgraph G["2. 推理生成阶段 (仅扰动 Logits)"]
+        direction LR
+        L1["raw_logits[Gt] += delta"]:::gen --> L2["/ T · rep_penalty · top_k 采样"]:::gen
+    end
+
+    subgraph V["3. 离线审计阶段 (隔离 Prompt · 只计 N 个 gen_ids)"]
+        direction LR
+        CNT["滑窗重建 Gt 并统计命中次数"]:::ver --> STAT["二项 Z-Score & lower.tail p 值"]:::ver
+    end
+
+    H --> L1
+    L2 -->|"产出 (prompt_ids, gen_ids)"| CNT
+    H -. "持有同一私钥" .-> CNT
+```
+
+## R torch 源码拆解与示例
+
+### 种子隔离与无污染验证
+
+教学模块 [watermark.R](https://github.com/sunbjt/book-llm/blob/main/R/watermark.R) 对 `05_logit_biasing.R` 做了两处关键工程加固：
+
+1. 全局 RNG 隔离保护（[第 14–27 行](https://github.com/sunbjt/book-llm/blob/main/R/watermark.R#L14-L27)）：`get_green_list()` 必须临时调用 `set.seed(seed_int)` 抽取绿名单，因此在进入函数瞬间备份 `.Random.seed` 并用 `on.exit()` 还原（若调用前本不存在随机种子则在退出时清理），确保不会意外锁死外部 R 实验循环的蒙特卡洛随机数状态。
+2. 高精度尾概率计算（[第 152 行](https://github.com/sunbjt/book-llm/blob/main/R/watermark.R#L152)）：相比直接写 `1 - pnorm(z_score)`，在 $Z > 8$ 时会因浮点靠近 `1.0` 下溢变成整零；改用 `stats::pnorm(z_score, lower.tail = FALSE)` 可精确输出低至 `1e-300` 量级的真实显著性水平。同时 `generate_with_watermark()`（[第 38–120 行](https://github.com/sunbjt/book-llm/blob/main/R/watermark.R#L38-L120)）在每步注入偏置之前，还会旁路记录未加水印原始分布对选中词的真实对数似然 `mean_logprob`，用来精确量化“水印越强，生成流畅度损失越大”的权衡代价。
+
+### 偏置强度与功效模拟
+
+独立脚本 [toy_ch16_watermark.R](https://github.com/sunbjt/book-llm/blob/main/scripts/toy_ch16_watermark.R) 完成了三层实证验证：复算原仓库 `110` 词元命中 `92` 次的精确统计量、在 2 层 Toy `LRPModel` 模型上扫描 5 档偏置强度 `delta = 0, 1, 2, 4, 8`，以及用精确二项尾概率评估“文本长度 $N$ $\times$ 改写替换攻击率”的检测功效（Power）曲线。
+
+```{r}
+#| label: ch16-watermark-toy
+#| message: false
+#| warning: false
+source("R/config.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/lrp_model.R")
+source("R/watermark.R")
+source("R/plot_theme.R")
+library(ggplot2)
+
+torch_manual_seed(42)
+set.seed(42)
+
+# 1. 原仓库实测统计量复算校验
+z_lab <- (92 - 110 * 0.5) / sqrt(110 * 0.5 * 0.5)
+p_lab <- stats::pnorm(z_lab, lower.tail = FALSE)
+cat(sprintf("原仓库复算 (N=110, hits=92): Z = %.4f, p = %.6e\n", z_lab, p_lab))
+
+# 2. 训练 2 层 Toy LRP 模型并扫参 delta = 0, 1, 2, 4, 8
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch16_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+ds <- BinDataset(bin_file, seq_len = 32L)
+
+model <- LRPModel(toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L, max_seq_len = 64L)
+x_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$x$x))
+y_all <- torch_stack(lapply(seq_len(length(ds)), function(i) ds$.getitem(i)$y))
+
+opt <- optim_adamw(model$parameters, lr = 4e-3, weight_decay = 0.01)
+model$train()
+for (ep in seq_len(35L)) {
+  opt$zero_grad()
+  out <- model(list(x = x_all, y = y_all))
+  out$loss$backward()
+  nn_utils_clip_grad_norm_(model$parameters, max_norm = 1.0)
+  opt$step()
+}
+model$eval()
+
+deltas <- c(0.0, 1.0, 2.0, 4.0, 8.0)
+prompts_wm <- c("贝叶斯定理用于计算", "梯度下降算法沿", "混合专家模型由")
+
+delta_df <- do.call(rbind, lapply(deltas, function(dd) {
+  hits_sum <- 0L; tok_sum <- 0L; lps <- numeric(0)
+  for (pr in prompts_wm) {
+    torch_manual_seed(100L + round(dd * 10L))
+    res <- generate_with_watermark(
+      model, tokenizer, pr,
+      max_new_tokens = 36L, temperature = 0.7, top_k = 10L, rep_penalty = 1.2,
+      use_watermark = (dd > 0), watermark_delta = dd, watermark_key = 421337L
+    )
+    vr <- verify_watermark(res$prompt_ids, res$gen_ids, toy_vocab, watermark_key = 421337L)
+    hits_sum <- hits_sum + vr$green_hits
+    tok_sum  <- tok_sum + vr$n_tokens
+    lps <- c(lps, res$mean_logprob)
+  }
+  z_val <- (hits_sum - tok_sum * 0.5) / sqrt(tok_sum * 0.25)
+  data.frame(
+    delta = dd, n_tokens = tok_sum, green_hits = hits_sum,
+    hit_pct = hits_sum / tok_sum * 100, z_score = z_val,
+    mean_logp = mean(lps, na.rm = TRUE)
+  )
+}))
+# 3. 不同长度与改写删改比例下的精确二项检出功效 (Z >= 2.0)
+lengths <- c(15L, 30L, 60L, 110L, 160L)
+attack_rates <- c(0.0, 0.20, 0.40)
+pwr_df <- do.call(rbind, lapply(attack_rates, function(atk) {
+  eff_p <- (1 - atk) * 0.80 + atk * 0.50
+  do.call(rbind, lapply(lengths, function(N) {
+    crit_k <- ceiling(N * 0.5 + 2.0 * sqrt(N * 0.25))
+    data.frame(
+      attack = factor(sprintf("%d%% 词元改写 (p=%.2f)", round(atk * 100), eff_p)),
+      N = N,
+      power_pct = stats::pbinom(crit_k - 1L, size = N, prob = eff_p, lower.tail = FALSE) * 100
+    )
+  }))
+}))
+```
+
+```{r}
+#| label: tbl-ch16-delta
+#| tbl-cap: "5 档水印偏置强度 delta 下的绿名单命中率、Z 值与原生对数似然（T = 0.7）"
+#| echo: false
+knitr::kable(
+  transform(delta_df, hit_pct = round(hit_pct, 1), z_score = round(z_score, 3), mean_logp = round(mean_logp, 3)),
+  col.names = c("偏置 delta", "生成词元数", "命中次数", "命中率 (%)", "Z-Score", "原生均对数似然"),
+  row.names = FALSE, align = c("c", "r", "r", "r", "r", "r")
+)
+```
+
+```{r}
+#| label: fig-ch16-delta-tradeoff
+#| fig-cap: "水印偏置强度 delta 与绿名单命中率及原生语言概率（流畅度）的权衡曲线"
+#| fig-width: 8.4
+#| fig-height: 4.1
+#| echo: false
+trade_long <- rbind(
+  data.frame(delta = factor(delta_df$delta), metric = "绿名单命中率 (%)", val = delta_df$hit_pct),
+  data.frame(delta = factor(delta_df$delta), metric = "原生模型平均对数似然 (越近 0 越通顺)", val = delta_df$mean_logp)
+)
+trade_long$metric <- factor(
+  trade_long$metric,
+  levels = c("绿名单命中率 (%)", "原生模型平均对数似然 (越近 0 越通顺)")
+)
+
+ggplot(trade_long, aes(x = delta, y = val, group = 1, color = metric)) +
+  geom_line(linewidth = 1.0, show.legend = FALSE) +
+  geom_point(size = 3.2, show.legend = FALSE) +
+  geom_label(
+    aes(label = sprintf("%.2f", val)),
+    vjust = -0.45, size = 2.9, fill = alpha("white", 0.85),
+    linewidth = 0, label.padding = unit(0.1, "lines"), show.legend = FALSE
+  ) +
+  facet_wrap(~metric, scales = "free_y") +
+  scale_color_manual(values = c("#0f766e", "#2563eb")) +
+  scale_y_continuous(expand = expansion(mult = c(0.14, 0.25))) +
+  labs(
+    title = "delta 偏置强度的检出率与流畅度权衡 (T = 0.7)",
+    subtitle = "适度偏置兼顾自然语言概率；推升至 delta = 4–8 虽把命中拉满 100%，原生对数似然却跌至 -2.98",
+    x = "水印偏置强度 delta",
+    y = NULL
+  ) +
+  theme_stat_lab()
+```
+
+## 实验复盘与踩坑实录
+
+### 实测复现与攻防边界
+
+先回顾原仓库 `05_logit_biasing.R` 在全量 `15M LRP SFT` 模型上的真实测试实录：输入“简单介绍一下数据科学。”，设置 `temperature = 0.3, watermark_delta = 2.0, top_k = 10, rep_penalty = 1.2, key = 421337L`，在隔离提示词后的 `110` 个生成词元中，一共命中绿名单 `92` 次，命中率高达 `83.64%`（远超 `50.00%` 期望基线），算出单侧统计量 $Z = 7.0556$，$p = 8.59 \times 10^{-13}$——即便每千万份人类文章，也几乎不可能纯靠运气撞出如此极端的正向偏离。
+
+再看上面 Toy 扫参结果与全量设定的互证关系：在本章 `T = 0.7` 下，$\delta = 2.0$ 的等效推力仅 $\delta_{\text{eff}} = 2.86$，在过拟合且尖锐的 Toy 模型上命中率仅微升至 `59.5%`（`mean_logp = -0.867`，流畅度几乎无损）；一旦把 $\delta$ 抬高到 `4.0`（$\delta_{\text{eff}} = 5.71$，逼近原仓库 `2.0 / 0.3 = 6.67` 的水平），绿名单命中率瞬间跳升至 `91.7%`（$Z = 5.774, p = 3.88 \times 10^{-9}$；到 $\delta = 8.0$ 时达 `100.0%`），但也付出了原生对数似然从 `-0.806` 滑向 `-1.981`（以及 $\delta = 8.0$ 跌至 `-2.204`）的代价。
+
+```{r}
+#| label: fig-ch16-power-curve
+#| fig-cap: "不同生成长度 N 与人工删改替换比例下的统计水印检出功效曲线 (Z >= 2.0)"
+#| fig-width: 8.4
+#| fig-height: 4.2
+#| echo: false
+pwr_lbl <- pwr_df[
+  !(pwr_df$N == 60L & grepl("^20%", pwr_df$attack)) &
+  !(pwr_df$N >= 110L & grepl("^0%|^20%", pwr_df$attack)),
+]
+pwr_lbl_top <- data.frame(N = c(110L, 160L), power_pct = c(100, 100), attack = levels(pwr_df$attack)[1], label = c("100.0%", "100.0%"))
+
+ggplot(pwr_df, aes(x = N, y = power_pct, color = attack, group = attack)) +
+  geom_line(linewidth = 1.05) +
+  geom_point(size = 3.2) +
+  geom_hline(yintercept = 80, linetype = "dashed", color = "#64748b", linewidth = 0.6) +
+  geom_label(
+    data = pwr_lbl,
+    aes(label = sprintf("%.1f%%", power_pct)),
+    vjust = ifelse(grepl("^40%", pwr_lbl$attack), 1.45, -0.5),
+    size = 2.8, fill = alpha("white", 0.85),
+    linewidth = 0, label.padding = unit(0.1, "lines"), show.legend = FALSE
+  ) +
+  geom_label(
+    data = pwr_lbl_top,
+    aes(x = N, y = power_pct, label = label),
+    color = "#0f766e", vjust = -0.5, size = 2.8,
+    fill = alpha("white", 0.85), linewidth = 0, label.padding = unit(0.1, "lines"), inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = c("#0f766e", "#f97316", "#dc2626"), name = NULL) +
+  scale_x_continuous(breaks = lengths, limits = c(8, 175)) +
+  scale_y_continuous(limits = c(10, 114), breaks = c(20, 50, 80, 100)) +
+  labs(
+    title = "二项检验的样本量门槛与抗改写能力（单侧门限 Z >= 2.0）",
+    subtitle = "N=15 短文本检出乏力；但当长度达 N=110 时，即便 40% 词元遭人为篡改仍保有 97.0% 检出率",
+    x = "生成序列长度 N (Tokens)",
+    y = "检出功效 Power (%)"
+  ) +
+  theme_stat_lab()
+```
+
+### 低熵语境与工程注意
+
+结合 @fig-ch16-power-curve，在实际使用统计水印时要注意三个制约条件：
+
+1. 文本长度是硬门槛（别拿一句话去测水印）：在 $Z \ge 2.0$ 门限下，若只生成 `N = 15` 个词元，即便绿名单率高达 `80%`，统计功效也只有 `64.8%`；一旦被用户改写替换 `40%` 词汇，功效立刻跌成 `24.2%`。相反当生成长度达到原仓库的 `N = 110` 词元时，就算遭受 `40%` 重度篡改，检出率依然稳守 `97.0%`，同时人类零水印文本误报率仅 `2.24%`。
+2. 低熵背诵免疫效应：面对“地球围绕太阳转”或代码关键字语法闭合等确定性极强的片段，模型本身的真值 Logit 远远甩开其他候选，适度 $\delta$ 根本无法也不该改写输出，因此纯事实/代码段的水印信号天然弱于开放式长文。
+3. 严禁混用“不同分词器重切后的 ID”验真：验证端的哈希完全建立在词元整数序列上，一旦发布文本经第三方拷贝后再用另一套 BPE 重新编码，局部词界变化会导致滑动哈希链错位，因此生产环境通常配合多字滑窗或语义级稳健分词规范共同审计。

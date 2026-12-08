@@ -1,0 +1,247 @@
+# 工业加速版架构 {#sec-decode-only-gqa}
+
+第 5 章借助 `luz` 声明式框架跑通了 15.08 M 基准模型的训练。但进入真实的大规模工程优化后，高封装框架往往会在显存受限或需要精细控制底层计算时束手束脚。
+
+本章对应原仓库的 `decode_only/` 工业加速版本，带你走出 `luz` 封装，用原生 `torch` 循环手写梯度累加、分组权重衰减与混合精度控制，并把注意力底座升级为大模型主流标配——分组查询注意力（GQA）与 KV Cache 增量解码。
+
+---
+
+## 统计直觉与问题提出
+
+### 为何要写原生循环？
+
+在 `stat-llm-lab/causal_lm/` 中我们依赖 `luz::fit()` 自动管理反向传播，这在快速验证想法时非常省心。但在工程调优阶段，一旦面临下面三类需求，原生循环（Native Torch Loop）几乎是必选项：
+
+1. 显存受限下的大 Batch 模拟：单张显卡可能只放得下 `batch_size = 64`，但优化稳定需要等价 `256` 的梯度方向。如果强行调大 `batch_size`，显卡立刻 OOM 报错；此时需要把 4 个微批次（Micro-Batch）的梯度累加在一起，再统一更新一次权重。
+2. 精细的参数正则分组：并非所有参数都适合施加 L2 权重衰减（Weight Decay）。如果对 1D 向量（如 `RMSNorm` 的缩放系数 `weight`）强加 `0.05` 的衰减，会不断把归一化尺度往零拉扯；同样，词嵌入矩阵 `tok_emb` 更新极为稀疏，衰减过重也会伤害低频词记忆。必须只对二维投影矩阵施加衰减，对其余 1D 参数豁免。
+3. 灵活的混合精度管理：在 Linux CUDA 环境下直接调用 `with_autocast(dtype = torch_bfloat16())` 与 `cuda_amp_grad_scaler()`，而在 Mac MPS 或 CPU 环境下自动切回常规分支。
+
+### MHA 的推理显存浪费
+
+第 2 章实现的标准多头注意力（MHA）中，8 个 Query 头各自拥有一套独立的 Key 和 Value 投影矩阵。训练时一次性并行算完影响不大，但在长文本自回归推理时，为了不每生成一个词就重算全部历史，系统必须把每一层、每一步算出的 Key 和 Value 张量常驻显存。
+
+如果每步都要保存 $H = 8$ 份完整的 KV 历史，显存很快就会被 KV Cache 塞满；而极端省显存的多查询注意力（MQA，所有 Query 头共享 1 组 KV）又会损失不同子空间的检索表达力。分组查询注意力（Grouped-Query Attention, GQA）给出了工业界公认的最优折中：让 $H = 8$ 个 Query 头分成两组或四组（如 `n_kv_heads = 2`），每 4 个 Query 头共享 1 组 Key/Value。参数量和显存立省 4 倍，表达力却与 MHA 几乎持平。
+
+### 无缓存重算有多慢？
+
+自回归生成第 $t$ 个词元时，前 $t-1$ 个历史词元的 Key 和 Value 向量其实早在前面几步就算过了，而且因为因果掩码的存在，历史词元的隐藏状态根本不会受新词元影响。如果不做缓存而每次把整条序列从头塞进模型，生成 $S$ 个词元的总计算复杂度就是平方级 $O(S^2)$；引入 KV Cache 后，推理拆分为 Prefill（一次性预填充提示词）和 Decode（每步只算最新 1 个词元），单步复杂度降至线性 $O(S)$。
+
+---
+
+## 核心数学与架构图解
+
+### GQA 维度与广播机制
+
+设隐藏维度为 $D$，Query 头数为 $H$，KV 头数为 $H_{kv}$（要求 $H$ 能被 $H_{kv}$ 整除，每组包含 $G = H / H_{kv}$ 个 Query 头），每头维度 $d_h = D / H$。线性投影后的维度对比为：
+
+$$
+\mathbf{Q} \in \mathbb{R}^{B \times H \times S \times d_h}, \qquad
+\mathbf{K}, \mathbf{V} \in \mathbb{R}^{B \times H_{kv} \times S \times d_h}
+$$
+
+在拼接完历史缓存后，只需沿头维度（R 张量第 2 维）调用 `$repeat_interleave(G, dim = 2L)` 将 $\mathbf{K}, \mathbf{V}$ 广播回 $H$ 个头即可复用标准 SDPA 计算注意力。
+
+单次推理（批大小 $B$、层数 $L$、序列总长 $S$、半精度 2 字节）时 KV Cache 的总显存占用为：
+
+$$
+\text{Memory}_{\text{KV}} = 2 \times B \times L \times H_{kv} \times S \times d_h \times 2 \text{ bytes}
+$$
+
+下面绘制不同序列长度下，MHA、GQA 与 MQA 的 KV Cache 显存占用对比（以 `full` 配置 $B=32, L=8, D=320, H=8, d_h=40$ 为例）：
+
+```{r}
+#| label: fig-ch06-gqa-memory
+#| fig-cap: "不同 KV 头数配置下，推理阶段 KV Cache 显存占用随序列长度的变化"
+source("R/plot_theme.R")
+
+seq_grid <- c(512, 1024, 2048, 4096)
+kv_configs <- list(
+  list(name = "MHA (n_kv = 8)", n_kv = 8),
+  list(name = "GQA (n_kv = 4)", n_kv = 4),
+  list(name = "GQA (n_kv = 2, 本书)", n_kv = 2),
+  list(name = "MQA (n_kv = 1)", n_kv = 1)
+)
+
+df_mem <- do.call(rbind, lapply(kv_configs, function(cfg) {
+  mb <- (2 * 32 * 8 * cfg$n_kv * seq_grid * 40 * 2) / (1024^2)
+  data.frame(seq_len = seq_grid, memory_mb = mb, arch = cfg$name)
+}))
+df_mem$arch <- factor(df_mem$arch, levels = vapply(kv_configs, `[[`, character(1), "name"))
+
+ggplot(df_mem, aes(x = seq_len, y = memory_mb, color = arch)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.4) +
+  scale_color_brewer(palette = "Set1") +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "GQA 对推理期 KV Cache 显存的线性压缩效应",
+    subtitle = "B=32, L=8, d_h=40, FP16；n_kv=2 相比标准 MHA 直接压缩 4 倍显存",
+    x = "上下文长度 (S)",
+    y = "KV Cache 显存占用 (MB)",
+    color = NULL
+  )
+```
+
+### 梯度累加与学习率缩放
+
+设物理微批次大小为 $B_{\text{micro}}$，累加步数为 $K$，等效全局批大小为 $B_{\text{eff}} = K \cdot B_{\text{micro}}$。在前向传播后，必须将微批次损失除以 $K$ 再反向传播：
+
+$$
+\nabla_\theta \mathcal{L}_{\text{eff}} = \sum_{k=1}^{K} \nabla_\theta \left(\frac{\mathcal{L}_k}{K}\right)
+$$
+
+这样累加完 $K$ 步后的梯度总和才严格等于一次性喂入 $B_{\text{eff}}$ 样本的平均梯度。原仓库同时在 AdamW 下按平方根缩放法同步调整学习率：$\text{lr}_{\text{new}} = \text{lr}_{\text{base}} \times \sqrt{K}$。
+
+### GQA 与缓存数据流
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-gqa-kv-flow
+%%| fig-cap: "GQA 头数压缩与 Prefill/Decode 增量缓存机制"
+flowchart TD
+  X(["当前输入 x<br/>Prefill: [B, S_p, D] | Decode: [B, 1, D]"]) --> QKV["Q: [B, H, S, d_h]<br/>K, V: [B, H_kv, S, d_h]"]
+  QKV --> ROPE["RoPE 旋转<br/>传入 offset = 历史缓存长度"]
+  ROPE --> CAT["沿长度维 (dim=3) 拼接 past_kv"]
+  PAST(["past_kv 缓存"]) -.-> CAT
+  CAT --> SAVE(["输出压缩态 present_kv<br/>仅占 H_kv 份显存"])
+  CAT --> REP["repeat_interleave(H / H_kv)<br/>沿头维展开对齐 Q"]
+  REP --> SDPA["SDPA 注意力<br/>use_causal = (S > 1)"]
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.4px,color:#0f172a;
+  classDef kv fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+  classDef gqa fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+
+  class X,QKV io
+  class PAST,CAT,SAVE kv
+  class ROPE,REP,SDPA gqa
+```
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/decode_only_gqa.R`（对应原仓库 `decode_only/Block_GQA_KVcache.R`、`decode_only_model.R`、`01_pretrain.R` 与 `02_inference.R`），独立完整脚本见 `scripts/toy_ch06_decode_only_gqa.R`。
+
+### GQA Block 实现细节
+
+打开 `R/decode_only_gqa.R`，除了将 `k_proj`、`v_proj` 缩小为 `n_kv_heads * head_dim`，还有三处极易写错的工程细节：
+
+1. Tensor Core 隐层对齐：在初始化 SwiGLU 的 `dim_hidden` 时，原仓库按 `multiple_of = 64` 向上取整（`64 * ceiling((dim * 8 / 3) / 64)`，在 $D = 320$ 下从 $853$ 对齐到 $896$），保证硬件矩阵乘契合 Tensor Core 分块对齐要求。
+2. 先存压缩缓存、再做头广播：必须先将 `k, v` 与 `past_kv` 拼接并保存为 `present_kv`，然后再调用 `repeat_interleave()` 展开给 `SDPA`——如果反过来先展开再保存，GQA 的显存节省效果就会彻底归零。
+3. 单步 Decode 必须关闭 `is_causal`：当 $S = 1$ 时，`query` 长度只有 $1$，而 `key, value` 长度是 $S_{\text{past}} + 1$。如果此时还开着 `is_causal = TRUE`，底层注意力掩码会按左上角对齐，把历史位置全部屏蔽成 $-\infty$！代码中用 `use_causal <- S > 1L` 精准避开了这个隐蔽陷阱。
+
+### 梯度累加等价性验证
+
+下面运行 `R/decode_only_gqa.R` 中的分组优化器与模型，验证“一次性跑 `Batch = 4`”与“拆成两个 `Batch = 2` 做梯度累加后更新一步”的权重变化是否完全等价，并对比 Full 规格下 MHA 与 GQA 的资源消耗：
+
+```{r}
+#| label: ch06-gqa-and-accum
+source("R/config.R")
+source("R/count_parameters.R")
+source("R/decode_only_gqa.R")
+
+full_hp <- get_lab_hparams("full")
+m_mha <- GQALM(full_hp$vocab_size, full_hp$dim, full_hp$n_layers,
+                     full_hp$n_heads, full_hp$seq_len, n_kv_heads = 8L, multiple_of = 64L)
+m_gqa <- GQALM(full_hp$vocab_size, full_hp$dim, full_hp$n_layers,
+                     full_hp$n_heads, full_hp$seq_len, n_kv_heads = 2L, multiple_of = 64L)
+
+cat(sprintf("MHA (n_kv=8) 参数量: %.2f M | GQA (n_kv=2) 参数量: %.2f M\n",
+            count_parameters(m_mha, FALSE)$total_m,
+            count_parameters(m_gqa, FALSE)$total_m))
+
+# 梯度累加等价性测试：Batch=4 单步 vs Batch=2 累加 2 步
+torch_manual_seed(123)
+m_full_b <- GQALM(256L, 64L, 2L, 4L, 64L, n_kv_heads = 2L, multiple_of = 32L)
+m_accum  <- GQALM(256L, 64L, 2L, 4L, 64L, n_kv_heads = 2L, multiple_of = 32L)
+invisible(with_no_grad({ m_accum$load_state_dict(m_full_b$state_dict()) }))
+
+x_b <- torch_randint(1L, 256L, size = c(4L, 16L), dtype = torch_long())
+y_b <- torch_randint(1L, 256L, size = c(4L, 16L), dtype = torch_long())
+
+opt_a <- optim_weight_decay_groups(m_full_b$parameters, lr = 1e-3, weight_decay = 0.05)
+opt_a$zero_grad()
+m_full_b(list(x = x_b, y = y_b))$loss$backward()
+opt_a$step()
+
+opt_b <- optim_weight_decay_groups(m_accum$parameters, lr = 1e-3, weight_decay = 0.05)
+opt_b$zero_grad()
+for (micro in list(1:2, 3:4)) {
+  (m_accum(list(x = x_b[micro, ], y = y_b[micro, ]))$loss / 2.0)$backward()
+}
+opt_b$step()
+
+max_diff <- max(vapply(names(m_full_b$parameters), function(nm) {
+  as.numeric((m_full_b$parameters[[nm]] - m_accum$parameters[[nm]])$abs()$max())
+}, numeric(1)))
+cat(sprintf("梯度累加权重最大绝对偏差: %.2e\n", max_diff))
+```
+
+### KV Cache 一致性与耗时
+
+接下来在 CPU 上同时运行 `generate_greedy_no_cache()` 与 `generate_greedy_kv_cache()`，既检查两套路径生成的 Token 序列与末步 Logits 是否严格一致，也实测生成长度从 `32` 拉长到 `192` 时的延迟变化曲线：
+
+```{r}
+#| label: fig-ch06-kv-speed
+#| fig-cap: "不同生成长度下，无缓存全重算与 KV Cache 增量解码的 CPU 耗时对比"
+torch_manual_seed(42)
+m_bench <- GQALM(512L, 192L, 4L, 6L, 512L, n_kv_heads = 2L, multiple_of = 64L)
+prompt_ids <- sample(1:512L, 32L, replace = TRUE)
+
+# 先严格核对数值等价性（生成 64 tokens）
+r_no <- generate_greedy_no_cache(m_bench, prompt_ids, max_new_tokens = 64L)
+r_kv <- generate_greedy_kv_cache(m_bench, prompt_ids, max_new_tokens = 64L)
+cat(sprintf("生成序列一致: %s | 末步 Logits 最大偏差: %.2e\n",
+            identical(r_no$ids, r_kv$ids),
+            as.numeric((r_no$last_logits - r_kv$last_logits)$abs()$max())))
+
+# 测算不同生成长度耗时
+gen_lens <- c(32L, 64L, 128L, 192L)
+df_bench <- do.call(rbind, lapply(gen_lens, function(ng) {
+  t0 <- proc.time()[["elapsed"]]
+  generate_greedy_no_cache(m_bench, prompt_ids, max_new_tokens = ng)
+  t_no <- proc.time()[["elapsed"]] - t0
+
+  t1 <- proc.time()[["elapsed"]]
+  generate_greedy_kv_cache(m_bench, prompt_ids, max_new_tokens = ng)
+  t_kv <- proc.time()[["elapsed"]] - t1
+
+  rbind(
+    data.frame(gen_len = ng, time_sec = t_no, mode = "无缓存全重算 O(S^2)"),
+    data.frame(gen_len = ng, time_sec = t_kv, mode = "KV Cache 解码 O(S)")
+  )
+}))
+
+ggplot(df_bench, aes(x = gen_len, y = time_sec, color = mode)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.6) +
+  scale_color_manual(values = c("无缓存全重算 O(S^2)" = "#dc2626", "KV Cache 解码 O(S)" = "#0284c7")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "KV Cache 在长序列自回归生成中的线性加速效果",
+    subtitle = "模型规格: dim=192, n_layers=4, n_kv_heads=2 (CPU 实测)",
+    x = "新生成 Token 数量",
+    y = "总耗时（秒）",
+    color = NULL
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 极小模型与极短序列下 KV Cache 的反直觉现象：
+   在 `scripts/toy_ch06_decode_only_gqa.R` 中，当用极微缩模型（`dim = 64`）仅生成 64 个词元时，KV Cache 耗时反而和无缓存接近甚至略慢。这是因为当单次矩阵乘极小时，R 语言调度循环以及每步调用 `torch_cat()` 拼接缓存张量的内存分配开销占了主导；但一旦把隐层维度与生成长度放大（如上图中 `dim = 192`、生成 `192` 个词元时），无缓存的平方级增长曲线陡然上扬，KV Cache 便立刻体现出近 1.8 倍乃至更高的加速优势。
+2. `past_kv` 与 `RoPE` 的位置对齐陷阱：
+   在 Decode 阶段输入长度为 `1` 时，如果不向 `RoPE` 传递 `offset = past_kv$k$size(3)`，每个新生成的词元都会被当成“第 1 个位置”来做旋转编码，导致位置信息错乱、生成出无意义乱码。
+3. 工程细节的综合权衡：
+   将 SwiGLU 隐层宽度向上对齐到 64 的倍数（`853 -> 896`）使基础 MHA 参数从 `15.08 M` 微增到 `15.41 M`，而开启 `n_kv_heads = 2` 的 GQA 后总参数反而下降至 `14.18 M`，同时把推理期的 KV Cache 显存直接削减为原来的四分之一。这套组合拳构成了后续第 7 章 MoE 模型的直接底座。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/decode_only_gqa.R` | `GQABlock`、`GQALM`、分组权重衰减与 KV Cache 生成 | `decode_only/Block_GQA_KVcache.R`、`decode_only_model.R`、`01_pretrain.R`、`02_inference.R` |
+| `scripts/toy_ch06_decode_only_gqa.R` | GQA 显存对比、梯度累加等价性与 KV Cache 验证脚本 | — |

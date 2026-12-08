@@ -1,0 +1,325 @@
+# 现代 Transformer 原子 {#sec-atomic-blocks}
+
+## 为什么要升级原子积木？
+
+在第 1 章中，我们仅用 `nn_layer_norm`、绝对位置嵌入 `pos_emb`、`nn_relu` 前馈网络以及手写单头掩码矩阵乘法，就成功跑通了一个自回归语言模型。然而，当我们把序列长度从 5 个词拉长到 $S = 512$、隐藏层扩充到 $D = 320$、网络堆叠到 $L = 8$ 层，并对比后续 7 套不同训练范式的模型时，第 1 章的朴素原型会暴露出尺度漂移、位置平移敏感、表达瓶颈和显存开销大四个结构性短板。
+
+为了解决这些问题，同时保证全书后续章节（Causal LM、GQA、MoE、LRP、InfoNCE、JEPA）能够在严格控制变量的前提下公平对比，我们先把所有模型共用的三块现代工业级“原子积木”提炼出来：`RMSNorm`、`RoPE` 与 `TransformerBlock`（多头注意力 + SDPA + SwiGLU）。
+
+## 统计直觉与问题提出
+
+把深度 Transformer 看作一条让隐状态不断演化的“特征流水线”时，随着上下文变长、层数 $L$ 堆叠，最容易出现两类底层失效风险：
+
+1. 尺度漂移与方差爆炸（Scale Drift）：连续矩阵乘与残差累加经过 $L$ 层之后，隐向量各维度的二阶矩（方差）如果不加约束，在前向传播中容易剧烈膨胀或衰减，在半精度训练下更会直接突破数值上界；
+2. 位置盲视与平移敏感（Position Blindness）：自注意力本质上是无序的集合内积运算，如果不注入位置信息，模型无法区分“猫追狗”和“狗追猫”；而如果位置注入方式不具备相对平移性，同一短语出现在句子开头与中段时算出的注意力模式就会截然不同。
+
+围绕这两个问题，现代大语言模型（以 LLaMA/DeepSeek 系列为代表）收敛出了三项标准工程设计：
+
+- Pre-Norm + RMSNorm：放弃对中心化的强执念（省去减均值操作），仅利用均方根缩放隐向量的模长，并将归一化放在注意力与前馈子层之前，为残差主干留出一条畅通无阻的梯度高速公路。
+- RoPE（旋转位置编码）：不再把位置向量直接“加”到词嵌入上，而是像调音叉一样在复平面内旋转 $Q$ 与 $K$ 的特征对，使内积天然蕴含相对位置差。
+- SwiGLU + 残差缩放初始化：以平滑门控乘法替代生硬的 ReLU 截断，并对直接汇入残差流的权重按层数 $1/\sqrt{2L}$ 缩放，从统计方差上封堵深层网络初始化爆炸的风险。
+
+## 核心数学与架构图解
+
+### RMSNorm 与溢出保护
+
+设输入隐向量为 $\mathbf{x} \in \mathbb{R}^D$。经典 LayerNorm 需要同时估计均值 $\mu$ 与方差 $\sigma^2$，而 RMSNorm（Root Mean Square Normalization）只保留二阶矩缩放并引入可学习增益参数 $\boldsymbol{\gamma} \in \mathbb{R}^D$：
+
+$$
+\text{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\sqrt{\frac{1}{D}\sum_{i=1}^{D} x_i^2 + \epsilon}} \odot \boldsymbol{\gamma}
+$$
+
+在半精度（FP16）训练环境下，这个看似普通的公式有个很容易踩中的数值隐患：IEEE 754 半精度浮点数的最大有限表示值只有 $65504$。一旦某个激活元素超过 $\sqrt{65504} \approx 255.9$，$x_i^2$ 就会上溢为 `Inf`，紧接着 `torch_rsqrt(Inf)` 变为 $0$，反向传播随即出现 `NaN`。
+
+因此，稳健的实现必须在计算平方和均值前将张量临时提升为 `float32`，完成归一化后再转回原始精度。
+
+### RoPE 旋转编码
+
+将特征向量 $\mathbf{q} \in \mathbb{R}^{d_h}$ 按两两一组划分为 $d_h / 2$ 个二维子空间（NeoX/LLaMA 风格将前半段 $\mathbf{x}^{(1)}$ 与后半段 $\mathbf{x}^{(2)}$ 配对）。对第 $k$ 组二维子空间定义角频率 $\theta_k = \text{base}^{-2k/d_h}$（默认 $\text{base} = 10000$）。
+
+在位置 $m$ 上，RoPE 对子空间执行角度为 $m\theta_k$ 的二维正交旋转：
+
+$$
+\mathcal{R}_{\Theta, m} \begin{bmatrix} x_k^{(1)} \\ x_k^{(2)} \end{bmatrix}
+=
+\begin{bmatrix}
+\cos(m\theta_k) & -\sin(m\theta_k) \\
+\sin(m\theta_k) & \cos(m\theta_k)
+\end{bmatrix}
+\begin{bmatrix} x_k^{(1)} \\ x_k^{(2)} \end{bmatrix}
+$$
+
+写成整个向量的逐元素运算（即代码中常见的 `rotate_half` 技巧）：
+
+$$
+\text{RoPE}(\mathbf{x}, m) = \mathbf{x} \odot \cos(m\boldsymbol{\theta}) + \text{rotate\_half}(\mathbf{x}) \odot \sin(m\boldsymbol{\theta})
+$$
+
+其中 $\text{rotate\_half}([\mathbf{x}^{(1)}, \mathbf{x}^{(2)}]) = [-\mathbf{x}^{(2)}, \mathbf{x}^{(1)}]$。由于旋转矩阵满足正交转置性质 $\mathcal{R}_{\Theta, m}^\top \mathcal{R}_{\Theta, n} = \mathcal{R}_{\Theta, n - m}$，位于 $m$ 的 Query 与位于 $n$ 的 Key 的点积满足：
+
+$$
+\langle \text{RoPE}(\mathbf{q}, m),\, \text{RoPE}(\mathbf{k}, n) \rangle = \mathbf{q}^\top \mathcal{R}_{\Theta, n - m} \mathbf{k}
+$$
+
+内积结果只依赖于相对位置偏移 $n - m$。
+
+### SwiGLU 门控网络
+
+传统 Transformer 的 FFN 包含两个线性矩阵（升维 $D \to 4D$，降维 $4D \to D$），参数量为 $8D^2$。SwiGLU 引入了三个投影矩阵 $\mathbf{W}_1, \mathbf{W}_2 \in \mathbb{R}^{D \times d_{\text{ff}}}$ 与 $\mathbf{W}_3 \in \mathbb{R}^{d_{\text{ff}} \times D}$：
+
+$$
+\text{SwiGLU}(\mathbf{x}) = \big(\text{SiLU}(\mathbf{x}\mathbf{W}_1) \odot (\mathbf{x}\mathbf{W}_2)\big)\mathbf{W}_3, \qquad \text{SiLU}(z) = z \cdot \sigma(z)
+$$
+
+为了使三矩阵版本的总参数量 $3 D \cdot d_{\text{ff}}$ 与传统双矩阵版本 $8D^2$ 基本持平，工程上标准取：
+
+$$
+d_{\text{ff}} = \left\lfloor \frac{8}{3} D \right\rfloor
+$$
+
+在全书的基准配置 $D = 320$ 下，`as.integer(320 * 8 / 3) = 853`。
+
+### TransformerBlock 形状追踪
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-transformer-block
+%%| fig-cap: "TransformerBlock 内部数据流：Pre-Norm、RoPE 旋转与 SwiGLU 双残差分支"
+%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 24, 'rankSpacing': 24, 'padding': 8}}}%%
+flowchart TD
+  X(["输入 x [B, S, D]"])
+
+  subgraph ATTN["多头因果自注意力 (MHA + RoPE)"]
+    direction LR
+    N1["RMSNorm"] --> QKV["QKV 投影<br/>[B, H, S, d_h]"] --> ROPE["RoPE 旋转"] --> SDPA["Causal SDPA"] --> OUT["out_proj<br/>[B, S, D]"]
+  end
+
+  ADD1(("+"))
+
+  subgraph FFN["SwiGLU 门控前馈网络"]
+    direction LR
+    N2["RMSNorm"] --> W1["w1 + SiLU<br/>[B, S, d_ff]"]
+    N2 --> W2["w2 线性<br/>[B, S, d_ff]"]
+    W1 --> MUL(("×"))
+    W2 --> MUL
+    MUL --> W3["w3 降维<br/>[B, S, D]"]
+  end
+
+  ADD2(("+"))
+  Y(["输出 [B, S, D]"])
+
+  X --> N1
+  X -. "残差 1" .-> ADD1
+  OUT --> ADD1
+  ADD1 --> N2
+  ADD1 -. "残差 2" .-> ADD2
+  W3 --> ADD2
+  ADD2 --> Y
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.5px,color:#0f172a;
+  classDef norm fill:#fff3cd,stroke:#d97706,stroke-width:1.5px,color:#0f172a;
+  classDef attn fill:#e0f2fe,stroke:#0284c7,stroke-width:1.5px,color:#0f172a;
+  classDef ffn fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a;
+  classDef op fill:#fee2e2,stroke:#dc2626,stroke-width:1.5px,color:#0f172a;
+
+  class X,Y io
+  class N1,N2 norm
+  class QKV,ROPE,SDPA,OUT attn
+  class W1,W2,W3 ffn
+  class ADD1,ADD2,MUL op
+```
+
+下表追踪单个张量批次穿过 `TransformerBlock` 时的精确维度变化（以 `full` 基准 $B=64, S=512, D=320, H=8, d_h=40, d_{\text{ff}}=853$ 为例）：
+
+| 计算阶段 | 张量形状 | 说明 |
+|---|---|---|
+| 输入 `x` / `norm1(x)` | `[64, 512, 320]` | Pre-Norm 不改变张量形状 |
+| `q_proj` / `k_proj` / `v_proj` + `transpose(2, 3)` | `[64, 8, 512, 40]` | 拆分 8 个头并将 `H` 置于第 2 维 |
+| `RoPE(q, k)` | `[64, 8, 512, 40]` | 前后半段对旋转，长度切片对齐 |
+| `SDPA` 输出 + `reshape` | `[64, 512, 320]` | 合并多头后经 `out_proj` 汇入残差 1 |
+| `w1` / `w2` 升维 | `[64, 512, 853]` | `d_ff = as.integer(320 * 8 / 3)` |
+| `w3` 降维 + 残差 2 | `[64, 512, 320]` | 形状不变，准备进入下一层 Block |
+
+### 残差缩放与权重共享
+
+在一个包含 $L$ 个 Block（每个 Block 含注意力与 FFN 共 $2L$ 个残差写入点）的模型中，若每个子层输出均带有独立方差 $\sigma^2$，则到达最终层时残差流方差将放大为 $2L \cdot \sigma^2$。为此，全书统一采用 GPT-2 风格的残差缩放初始化：
+
+- 普通线性层与嵌入层：$\mathcal{N}(0,\, 0.02^2)$；
+- 直接写入残差流的 `out_proj` 与 `w3`：$\mathcal{N}\!\left(0,\, \left(\frac{0.02}{\sqrt{2L}}\right)^2\right)$。
+
+同时，在语言模型输出头采用权重共享（Weight Tying）：将词嵌入矩阵 $\mathbf{W}_{\text{emb}} \in \mathbb{R}^{V \times D}$ 直接复用为输出投影权重，既减少参数冗余，又强制输入语义空间与输出预测空间对齐。
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学主干代码位于 `R/config.R`、`R/atomic_blocks.R` 与 `R/count_parameters.R`（对应原仓库 `stat-llm-lab` 中的 `config.R`、`utils/atomic_blocks.R` 与 `utils/count_parameters.R`）。
+
+### Toy/Full 双轨配置
+
+原仓库需要在个人 Mac（MPS）、云端训练服务器（Linux CUDA）和轻量级推理生产机（Linux CPU）三套环境间无缝切换，因此 `R/config.R` 封装了硬件自动检测与超参预设：
+
+```{r}
+#| label: ch01-config
+source("R/config.R")
+
+env <- detect_lab_env()
+toy_hp  <- get_lab_hparams("toy")
+full_hp <- get_lab_hparams("full")
+
+cat(sprintf("当前检测设备: %s\n", env$mode))
+str(toy_hp)
+```
+
+全书后续章节都会沿用 `get_lab_hparams("toy")` 与 `get_lab_hparams("full")` 的双轨约定：
+
+- `toy` 模式（$V=512, D=64, L=2, H=4, S=32$）：用于本地 CPU/MPS 在 1 分钟内走通前向、反向与推理测试；
+- `full` 模式（$V=16384, D=320, L=8, H=8, S=512$）：与 `stat-llm-lab` 全量单卡训练实验保持一致。
+
+### 原子模块源码剖析
+
+加载 `R/atomic_blocks.R` 后，我们可以直接审视其中最核心的三处 R torch 实现细节：
+
+1. R 的 1-based 索引习惯：在 `RoPE` 中，`t <- torch_arange(1, max_seq_len)` 与前向切片 `start_pos:end_pos` 均采用 1 起始下标；同时通过 `self$register_buffer(...)` 注册 `cos_cached` 与 `sin_cached`，使它们不参与梯度更新却能随 `model$to(device = ...)` 自动迁移设备。
+2. 多头维度重排与内存连续性：`q_proj(h_norm)$view(c(B, S, H, d_h))$transpose(2, 3)$contiguous()` 将序列长度维度放到第 3 维、头数放到第 2 维，以匹配 `torch_scaled_dot_product_attention` 的 `[B, H, S, d_h]` 契约；末尾调用 `$contiguous()` 确保张量底层内存连续。
+3. 条件半精度 SDPA：在 CUDA/MPS 后端将 `q, k, v` 临时转为 `float16` 以触发 FlashAttention / 高效核函数，而在 CPU 上保持 `float32` 以避免无谓的精度损失与类型转换开销。
+
+下面执行本章验证脚本的核心检查项，在 CPU 上实测张量形状、FP16 溢出保护与 RoPE 相对位置内积不变性：
+
+```{r}
+#| label: ch01-toy-verify
+source("R/atomic_blocks.R")
+source("R/count_parameters.R")
+
+torch_manual_seed(42)
+
+# 1. Toy Block 前向张量流验证
+block_toy <- TransformerBlock(
+  dim = toy_hp$dim,
+  n_heads = toy_hp$n_heads,
+  max_seq_len = toy_hp$seq_len
+)$to(device = env$device)
+
+x_toy <- torch_randn(toy_hp$batch_size, toy_hp$seq_len, toy_hp$dim, device = env$device)
+with_no_grad({
+  y_toy <- block_toy(x_toy)
+})
+cat(sprintf("Toy Block 输入形状: [%s] -> 输出形状: [%s]\n",
+            paste(x_toy$shape, collapse = ", "),
+            paste(y_toy$shape, collapse = ", ")))
+
+# 2. FP16 RMSNorm 溢出对比
+x_large <- torch_full(c(1, 4, 64), 300.0, dtype = torch_float16())
+unsafe_var <- as.numeric((x_large$pow(2)$mean(dim = -1, keepdim = TRUE))[1, 1, 1])
+
+rms_safe <- RMSNorm(64)$to(dtype = torch_float16())
+with_no_grad({
+  safe_val <- as.numeric(rms_safe(x_large)[1, 1, 1])
+})
+cat(sprintf("直接 FP16 求平方均值: %s | FP32 保护后 RMSNorm 输出: %.4f\n",
+            unsafe_var, safe_val))
+
+# 3. RoPE 平移不变性数值验证
+rope <- RoPE(head_dim = 16, max_seq_len = 64)
+q0 <- torch_randn(1, 1, 1, 16)
+k0 <- torch_randn(1, 1, 1, 16)
+
+pair_dot <- function(pos_q, pos_k) {
+  q_seq <- torch_zeros(1, 1, 32, 16)
+  k_seq <- torch_zeros(1, 1, 32, 16)
+  q_seq[, , pos_q, ] <- q0
+  k_seq[, , pos_k, ] <- k0
+  out <- rope(q_seq, k_seq)
+  as.numeric((out$q[, , pos_q, ] * out$k[, , pos_k, ])$sum())
+}
+
+dot_2_5   <- pair_dot(2, 5)
+dot_12_15 <- pair_dot(12, 15)
+cat(sprintf("RoPE 内积 @(2,5) = %.6f vs @(12,15) = %.6f (绝对差值: %.2e)\n",
+            dot_2_5, dot_12_15, abs(dot_2_5 - dot_12_15)))
+```
+
+> 读者也可以随时在项目根目录直接运行独立脚本 `Rscript scripts/toy_ch02_atomic_blocks.R` 来复现上述全部验证。
+
+### Full 规格参数分布
+
+用 `full` 超参组装出完整的 8 层骨架，并调用 `count_parameters()` 统计各组件参数分布：
+
+```{r}
+#| label: ch01-param-anatomy
+source("R/plot_theme.R")
+
+FullBackbone <- nn_module(
+  "FullBackbone",
+  initialize = function(hp) {
+    self$tok_emb <- nn_embedding(hp$vocab_size, hp$dim)
+    self$layers <- nn_module_list(lapply(
+      seq_len(hp$n_layers),
+      function(i) TransformerBlock(hp$dim, hp$n_heads, hp$seq_len)
+    ))
+    self$norm_f <- RMSNorm(hp$dim)
+  }
+)
+
+backbone <- FullBackbone(full_hp)
+res_params <- count_parameters(backbone, verbose = TRUE)
+
+# 按组件统计参数构成
+emb_params <- backbone$tok_emb$weight$numel()
+attn_params <- sum(vapply(seq_len(full_hp$n_layers), function(i) {
+  blk <- backbone$layers[[i]]
+  blk$q_proj$weight$numel() + blk$k_proj$weight$numel() +
+    blk$v_proj$weight$numel() + blk$out_proj$weight$numel()
+}, numeric(1)))
+ffn_params <- sum(vapply(seq_len(full_hp$n_layers), function(i) {
+  blk <- backbone$layers[[i]]
+  blk$w1$weight$numel() + blk$w2$weight$numel() + blk$w3$weight$numel()
+}, numeric(1)))
+norm_params <- res_params$total - emb_params - attn_params - ffn_params
+
+df_comp <- data.frame(
+  component = factor(
+    c("Token Embedding (Weight Tied)", "8x Attention (Q/K/V/O)", "8x SwiGLU FFN (W1/W2/W3)", "RMSNorms"),
+    levels = c("RMSNorms", "8x Attention (Q/K/V/O)", "Token Embedding (Weight Tied)", "8x SwiGLU FFN (W1/W2/W3)")
+  ),
+  params_m = c(emb_params, attn_params, ffn_params, norm_params) / 1e6
+)
+df_comp$pct <- df_comp$params_m / sum(df_comp$params_m) * 100
+
+ggplot(df_comp, aes(x = component, y = params_m, fill = component)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%.2f M (%.1f%%)", params_m, pct)),
+            hjust = -0.08, size = 3.6) +
+  coord_flip(ylim = c(0, max(df_comp$params_m) * 1.32)) +
+  scale_fill_brewer(palette = "Set2") +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "15.08M 基准模型参数分布（Weight Tying 共享输出头）",
+    subtitle = sprintf("V=%d, D=%d, L=%d, H=%d, d_ff=%d",
+                       full_hp$vocab_size, full_hp$dim, full_hp$n_layers,
+                       full_hp$n_heads, as.integer(full_hp$dim * 8 / 3)),
+    x = NULL, y = "参数量（Million）"
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 为什么小模型必须做 Weight Tying？
+   从上面的参数解剖图可以直观看到，词嵌入矩阵 `tok_emb`（$16384 \times 320$）独自就占用了 5.24 M（34.8%）参数，甚至超过全部 8 层自注意力矩阵的总和（3.28 M，21.7%）。如果不共享输入嵌入与输出头权重，模型总参数会直接膨胀到 20.32 M，而新增的 524 万参数仅服务于最后一步词表线性投影，极易过拟合且拉低训练效率。
+2. FP16 下 RMSNorm 静默溢出的真实教训：
+   在原仓库初期的 `utils/atomic_blocks.R` 中，`RMSNorm` 直接对输入求 `x$pow(2)`；在切换到半精度混合训练或深化多层残差时，一旦局部激活幅度触及 $256$ 量级便会出现整批 `NaN`。因此本书教学版 `R/atomic_blocks.R` 从一开始就强制采用 `float32` 方差计算作为默认安全规范。
+3. RoPE 1-based 索引的跨框架对照提醒：
+   而在第 1 章我们曾见过 `0-based` 与 `1-based` 位置切片的写法，本实验统一采用 `torch_arange(1, max_seq_len)`（位置从 $1$ 开始）。由于决定注意力模式的是相对差值 $m - n$，只要训练与推理（含后续第 6 章的 KV Cache `offset`）统一使用同一起点，二者在数学上完全等价；唯一需要注意的是，绝不能把 Python 预计算的 `0-based` RoPE 权重直接混入 `1-based` 缓存切片中而不做位置偏移校准。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/config.R` | 跨平台设备检测与 `toy` / `full` 双轨超参 | `config.R` |
+| `R/atomic_blocks.R` | 含 FP32 保护的 `RMSNorm`、`RoPE`、`TransformerBlock` | `utils/atomic_blocks.R` |
+| `R/count_parameters.R` | 模型参数量统计辅助函数 | `utils/count_parameters.R` |
+| `scripts/toy_ch02_atomic_blocks.R` | 第 2 章独立可运行验证脚本 | — |

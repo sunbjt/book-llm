@@ -1,0 +1,76 @@
+project:
+  type: book
+  output-dir: _book
+  execute-dir: project
+
+lang: zh
+
+execute:
+  freeze: auto
+  echo: true
+  warning: false
+  message: false
+
+knitr:
+  opts_chunk:
+    dev: "ragg_png"
+    dpi: 180
+
+book:
+  title: "大模型的统计实验室"
+  subtitle: "基于 R torch 从零构建、剖析与评测大语言模型"
+  author: "刘思喆"
+  date: "2026-11-08"
+  repo-url: https://github.com/sunbjt/book-llm
+  chapters:
+    - index.qmd
+    - part: "直觉、底座与数据"
+      chapters:
+        - chapters/01-llm-intuition.qmd
+        - chapters/02-atomic-blocks.qmd
+        - chapters/03-tokenizer-data.qmd
+        - chapters/04-corpus-audit.qmd
+    - part: "自回归与工程加速"
+      chapters:
+        - chapters/05-causal-lm.qmd
+        - chapters/06-decode-only-gqa.qmd
+        - chapters/07-moe.qmd
+    - part: "潜空间探索与评测"
+      chapters:
+        - chapters/08-latent-residual.qmd
+        - chapters/09-latent-contrastive.qmd
+        - chapters/10-jepa-world-model.qmd
+        - chapters/11-benchmark-eval.qmd
+    - part: "蒸馏与不确定性"
+      chapters:
+        - chapters/12-distillation.qmd
+        - chapters/14-uncertainty-hallucination.qmd
+    - part: "解释、水印与部署"
+      chapters:
+        - chapters/15-interpretability.qmd
+        - chapters/16-watermarking.qmd
+        - chapters/17-web-serving.qmd
+  appendices:
+    - chapters/appendix-a-code-map.qmd
+    - chapters/appendix-b-env.qmd
+
+format:
+  html:
+    theme:
+      light: united
+      dark: darkly
+    css: assets/custom.css
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    mermaid:
+      theme: neutral
+  typst:
+    toc: true
+    number-sections: true
+    papersize: a4
+    margin:
+      x: 2.2cm
+      y: 2.4cm

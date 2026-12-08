@@ -1,0 +1,35 @@
+# 代码映射与资源下载 {#sec-code-map}
+
+本附录汇总全书 16 章教学代码（[R/](https://github.com/sunbjt/book-llm/tree/main/R) 与 [scripts/](https://github.com/sunbjt/book-llm/tree/main/scripts)）和原实验仓库 `stat-llm-lab` 各脚本的精确映射关系，并整理随书样本与全量数据集获取方式。
+
+## 全书章节与代码对照
+
+| 章节 | 教学模块（`R/`） | 可运行脚本（`scripts/`） | `stat-llm-lab` 原仓对应 |
+|---|---|---|---|
+| 第 1 章 | `R/config.R`, `R/plot_theme.R` | `toy_ch01_llm_intuition.R` | `config.R`（本书新增引导） |
+| 第 2 章 | `R/atomic_blocks.R`, `R/count_parameters.R` | `toy_ch02_atomic_blocks.R` | `utils/atomic_blocks.R`, `count_parameters.R` |
+| 第 3 章 | `R/data_cleaning.R`, `R/tokenizer.R` | `toy_ch03_tokenizer_data.R` | `tidydata/*`, `utils/BPETokenizer.R`, `utils/token_prep.R` |
+| 第 4 章 | `R/corpus_audit.R` | `toy_ch04_corpus_audit.R` | `token_quality/loss_probe.R`, `readme.md` 第四章 |
+| 第 5 章 | `R/causal_lm.R`, `R/schedulers.R` | `toy_ch05_causal_lm.R` | `causal_lm/*`, `loss.qmd`, `img/wsd_multiplier.R` |
+| 第 6 章 | `R/decode_only_gqa.R` | `toy_ch06_decode_only_gqa.R` | `decode_only/*` |
+| 第 7 章 | `R/moe_model.R` | `toy_ch07_moe.R` | `moe/*` |
+| 第 8 章 | `R/lrp_model.R` | `toy_ch08_lrp.R` | `latent_residual/*` |
+| 第 9 章 | `R/contrastive_model.R` | `toy_ch09_contrastive.R` | `latent_contrastive/*`, `pure_infonce/*` |
+| 第 10 章 | `R/jepa_model.R` | `toy_ch10_jepa.R` | `world_model/*` |
+| 第 11 章 | `R/eval_benchmark.R` | `toy_ch11_benchmark.R` | `labs/08_benchmark.R`, `labs/files/benchmark_1300_v2.jsonl` |
+| 第 12 章 | `R/distillation.R` | `toy_ch12_distillation.R` | `Distillation/01a_teacher_logits.py`, `01b_student_project.py`, `02_train.R` |
+| 第 13 章 | `R/uncertainty.R` | `toy_ch14_uncertainty.R` | `labs/10_semantic_entropy.R`, `07_conformal_inference.R`, `06_self_verifier.R` |
+| 第 14 章 | `R/interpretability.R` | `toy_ch15_interpretability.R` | `labs/06_logit_lens_probe.R`, `09_representation_engineering.R` |
+| 第 15 章 | `R/watermark.R` | `toy_ch16_watermark.R` | `labs/05_logit_biasing.R` |
+| 第 16 章 | `R/web_serving.R` | `toy_ch17_serving.R`, `serve_demo.R` | `server/0_run_ui_*.R`, `generate_stream_*.R`, `www/index.html` |
+
+## 随书样本与全量数据
+
+随书附带的轻量化示例数据存放在 [data-sample/](https://github.com/sunbjt/book-llm/tree/main/data-sample)，所有 Toy 脚本无需下载外部大模型权重即可直接在 CPU 上运行：
+
+- `data-sample/ch03_toy_corpus.jsonl`：20 条含脏格式与近似重复的教学 JSONL 样本，供第 3 章清洗、MinHash 去重与 BPE 打包演示。
+- `data-sample/ch04_audit_corpus.txt`：30 条含专有名词、统计概念与长译名的短句语料，贯穿第 4–16 章轻量训练与诊断脚本。
+- `data-sample/ch05_toy_sft.jsonl`：第 5 章指令微调与 `loss_mask` 屏蔽示例问答对。
+- `data-sample/ch13_toy_benchmark.jsonl`：从全量 1300 题抽取的 14 道跨类别选择题，供第 11 章数据集审计与长度偏置消融验证。
+
+若需复现完整 15M–28M 参数规模的全量预训练与 SFT 微调，可从 HuggingFace 数据集项目 [sunbjt/Rtomic](https://huggingface.co/datasets/sunbjt/Rtomic) 获取原始数据（包含约 `800M` 预训练文件 `data/raw/pretrain_clean.jsonl` 与 `3000` 条对话微调文件 `data/raw/qa_no_think.jsonl`），并对照原仓库 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab) 切换 `get_lab_hparams("full")` 配置运行。

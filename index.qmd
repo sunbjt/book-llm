@@ -1,0 +1,74 @@
+# 前言 {.unnumbered}
+
+欢迎来到《大模型的统计实验室》。
+
+## 从统计建模到大语言模型
+
+剥开参数规模与工程包装的外壳，大语言模型（Large Language Model, LLM）在数学上解决的是一个极为经典却又无比艰难的序列概率建模问题：给定一段离散文本序列 $(x_1, x_2, \dots, x_T)$，如何精确刻画它的联合概率分布？
+
+借助概率论的链式法则，自回归语言模型将联合分布分解为一系列条件概率的连乘：
+
+$$
+P(x_1, x_2, \dots, x_T) = \prod_{t=1}^{T} P(x_t \mid x_1, x_2, \dots, x_{t-1})
+$$
+
+这个看似朴素的“预测下一个词元（Next-Token Prediction）”目标，实际上迫使模型在有限上下文窗口内同时解决三件事：压缩人类语言中的事实知识、捕获长距离句法与逻辑依赖、并在开放词表上输出校准后的概率分布。而当这个底座构建完成后，通过监督微调（SFT）屏蔽提示词损失、仅对回答部分做条件概率对齐，模型便从“文本续写器”演化为能够遵循指令的对话系统。
+
+然而，在真实构建与分析 LLM 的过程中，仅仅会“跑通一次交叉熵训练”远远不够。本书所依托的开源项目 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab) 正是为了系统回答围绕 LLM 的五个核心问题而建立的：
+
+1. 语料如何决定智能上限？在低算力、小参数预算下，如何通过图谱采样、去重、语义过滤与点互信息（PMI）审计，避免模型学成“高流利度的胡说八道”？
+2. 计算架构如何兼顾表达力与效率？从基础 Causal LM 到 GQA、KV Cache 与 DeepSeek-MoE 风格双轨专家，每一项工程改进究竟在省什么、换什么？
+3. 一定要在词表空间做交叉熵预测吗？这是本实验室最具探索性的问题之一：如果我们把预测目标从离散 Token 改到连续潜空间（残差预测 LRP、对比学习 InfoNCE、乃至 Yann LeCun 提出的 JEPA 世界模型），模型的逻辑推理与抗干扰能力会发生什么改变？
+4. 如何科学地评测、蒸馏并量化不确定性？如何消除选择题评测中的选项长度偏差？把大模型知识“软蒸馏”给 15M 小模型究竟是灵丹还是毒药？如何用语义熵与自验证发现幻觉？
+5. 黑盒内部发生了什么，生成内容如何追踪与交付？如何用 Logit Lens 与表征工程（RepE）透视隐藏层演化、用二项分布 Z 检验为生成文本打上可验证的统计水印，并用纯 R 部署异步流式 Web 服务？
+
+## 为何选择 R torch 实验场？
+
+在 Python 与 PyTorch 占据统治地位的今天，使用 R 语言的 `torch` 与 `luz` 框架，在 15M~26M 参数规模、单卡 1~2 小时的可控实验预算内从零搭建 LLM，有两个不可替代的优势：
+
+1. 剥离框架黑盒，专注统计本质。无论是 PMI 实体覆盖审计、MinHash+LSH 去重、长度归一化对数似然评测，还是语义熵与绿名单水印假设检验，本质上都是统计学与数据分析问题。R 生态能让诊断分析与张量建模无缝闭环。
+2. 低成本快速证伪。只有在 1~2 小时即可跑完一轮对照实验的尺度上，独立研究者才负担得起对 6 套模型架构、消融分支和正反实验结果做严格控制变量的横向比拼。
+
+## 读者前提与全书结构
+
+- 前置要求：本书默认读者熟悉 R 语言（`data.table`、`ggplot2`、`R6`）并已掌握 `torch` 张量、自动微分与 `nn_module` 基础（这部分框架基础请参阅作者专著[《深度学习和生成式AI——R torch 核心算法与实战》](https://rtorchbook.cc)，本书不再重复铺垫语法）；但不要求读者事先了解大语言模型或 Transformer 原理——第 1 章会直接从零建立自回归、注意力与实验环境的直观认知，再于第 2 章平滑过渡到现代 LLM 的原子积木。
+- 每章均采用四段式行文：
+  1. 统计直觉与问题提出：为什么需要这个模块或实验？
+  2. 核心数学与架构图解：关键公式、Mermaid 架构图与张量维度追踪表。
+  3. R torch 逐行拆解与 Toy 示例：基于 `R/` 与 `scripts/` 中提炼的教学主干代码，提供可在个人电脑 CPU/MPS 上数分钟跑通的微缩实验；同时给出切换至全量 GPU 训练的参数配置。
+  4. 实验复盘与负结果分析：不仅展示成功曲线，更诚实复盘项目中的失效案例（例如纯 JEPA 的表征坍塌、软标签蒸馏为何反而导致小模型记忆掉分等）。
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-book-roadmap
+%%| fig-cap: "《大模型的统计实验室》全书五大部分与依赖路线"
+flowchart LR
+  P1["第一部分：直觉、底座与数据<br/>第 1~4 章<br/>LLM 原理 · 积木 · BPE · PMI"]
+  P2["第二部分：自回归与加速<br/>第 5~7 章<br/>Causal LM · 工业加速 · MoE"]
+  P3["第三部分：潜空间与评测<br/>第 8~11 章<br/>LRP · InfoNCE · JEPA · 架构比拼"]
+  P4["第四部分：蒸馏与不确定性<br/>第 12~13 章<br/>软标签蒸馏 · 语义熵/Conformal"]
+  P5["第五部分：解释、水印与部署<br/>第 14~16 章<br/>Logit Lens/RepE · 水印 · 服务"]
+
+  P1 --> P2
+  P2 --> P3
+  P2 --> P4
+  P3 --> P4
+  P4 --> P5
+
+  classDef base fill:#e8f4fd,stroke:#3b82f6,stroke-width:1.5px,color:#1e293b;
+  classDef core fill:#eafaf1,stroke:#10b981,stroke-width:1.5px,color:#1e293b;
+  classDef exp  fill:#fef9e7,stroke:#f59e0b,stroke-width:1.5px,color:#1e293b;
+  classDef eval fill:#f3e8ff,stroke:#8b5cf6,stroke-width:1.5px,color:#1e293b;
+  classDef app  fill:#fde8e8,stroke:#ef4444,stroke-width:1.5px,color:#1e293b;
+
+  class P1 base
+  class P2 core
+  class P3 exp
+  class P4 eval
+  class P5 app
+```
+
+## 代码与资源说明
+
+- 本书仓库中的 `R/` 与 `scripts/` 目录存放经重构精简的教学版主干代码，与各章正文严格同步；完整实验历史可参阅原仓库 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab)。
+- 轻量化示例语料、Checkpoint 训练日志与测试题子集随书附带在 `data-sample/` 目录；全量语料与预训练权重可通过附录 A 提供的 HuggingFace 链接获取。

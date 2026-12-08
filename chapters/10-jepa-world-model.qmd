@@ -1,0 +1,299 @@
+# JEPA 世界模型与防坍塌 {#sec-jepa-world-model}
+
+2026 年 5 月的一次交流成为整个 `stat-llm-lab` 项目的起源：既然 Yann LeCun 团队在图像世界模型上提出 JEPA（Joint Embedding Predictive Architecture）——放弃预测底层像素细节、转而在抽象潜空间预测未来表征，那么把这套思想搬进离散语言建模里，会得到什么结果？
+
+本章完整复现了全书参数结构最复杂、也最具实验色彩的 `world_model/`（总参数 `26.43 M`，其中在线可训练参数 `16.59 M`）。它一方面在“约束满足”评测维度拿到了全场最高的 `42.0%`，另一方面也用非常直接的反例说明：如果离开 VICReg 正则化与 20% 交叉熵监督锚点，纯 JEPA 在语言模型上会直接发生表征坍塌。
+
+---
+
+## 统计直觉与问题提出
+
+### 为何在抽象空间预测？
+
+无论是第 5 章的 Causal LM、第 8 章的 LRP 还是第 9 章的 InfoNCE，最终都在逼近“下一个具体词元”的精确匹配。然而自然语言里充满了表层噪音——同义词替换、语序微调、标点习惯差异都会改变具体词元 ID，但句子想表达的高层语义状态其实没变。
+
+JEPA 的哲学是：不要用生成网络去死磕表层细节，而是设立一对双编码器：
+
+- 在线 Context 网络：读取当前输入 $x$，先生成上下文特征 $\mathbf{h}_x$，再沿用第 8 章的残差预测器推断未来抽象状态 $\mathbf{pred}_z = \mathbf{h}_x + \Delta(\mathbf{h}_x)$；
+- 冻结 Target 网络：读取真实未来词元 $y$，提取目标特征 $\mathbf{h}_y$，再借助一个包含 $4096$ 个概念簇中心的向量量化码本（VQ Codebook），强行把连续向量吸附到最近的离散聚类中心 $\mathbf{q}$，过滤高频词表噪声后得到纯净目标，再最小化预测与量化目标的均方误差（MSE）。
+
+### 纯 JEPA 的坍塌风险
+
+把“预测抽象特征的 MSE”写进代码跑第一轮实验时，读者往往会被一个假象迷惑：训练 MSE 几乎瞬间掉到 `0.0005` 以下，看起来模型已经完美学会了预测未来！
+
+可是一测生成或看潜向量方差，模型已经彻底废了。这就是自监督学习中最经典的表征坍塌（Representation Collapse）：
+
+1. 常数坍塌：如果 Context 网络和 Target 网络学会偷懒——不管输入什么文本，统统输出同一个常数向量 $\mathbf{c}$（甚至接近全零向量），那么 $\text{MSE}(\mathbf{c}, \mathbf{c}) = 0$，预测损失直接满分，但模型丢失了全部语义区分度。
+2. 维度冗余坍塌：即使通过冻结 Target 权重 + EMA 慢更新阻断了瞬间全零坍塌，网络依然会把 $D = 320$ 个特征维度全部压缩进少数几个高度相关的方向上，浪费绝大多数通道容量。
+3. 脱离词表的语义漂移：即便用 VICReg 强行撑开了特征方差与独立性，Target 网络仍然可能只学出某种与具体词元无关的全局位置模式（完全忽略当前词到底是什么），导致无法解码回人类语言。
+
+为了堵住这三道溃口，原仓库在迭代过程中陆续叠加上了 EMA 慢更新、VQ 承诺损失、VICReg 方差/协方差正则，以及最关键的 20% 交叉熵“真理之锚”。
+
+---
+
+## 核心数学与架构图解
+
+### EMA 与 VQ 码本直通
+
+Target 编码器参数 $\theta_{\text{target}}$ 不参与反向传播，而是在每步梯度更新后，按指数移动平均（Exponential Moving Average, EMA）缓慢追踪在线 Context 网络参数 $\theta_{\text{online}}$（原仓库取 $\tau = 0.99$）：
+
+$$
+\theta_{\text{target}} \leftarrow \tau\,\theta_{\text{target}} + (1 - \tau)\,\theta_{\text{online}}
+$$
+
+对于目标特征 $\mathbf{h}_y \in \mathbb{R}^{B \times S \times D}$，码本矩阵 $\mathbf{C} \in \mathbb{R}^{K \times D}$（全量取 $K = 4096$ 个聚类中心）通过余弦点积检索最近邻中心 $\mathbf{q} = \mathbf{C}_{k^*}$，并利用直通估计器（Straight-Through Estimator, STE）构造前向离散、反向保留梯度的连接：
+
+$$
+\mathbf{q}_{\text{ste}} = \mathbf{h}_y + \text{sg}(\mathbf{q} - \mathbf{h}_y)
+$$
+
+其中 $\text{sg}(\cdot)$ 表示停止梯度（`$detach()`）。
+
+### 五项混合损失拆解
+
+完整 `JEPA_VQ` 的总损失由五个协同组件构成：
+
+1. 预测损失（Prediction MSE）：$\mathcal{L}_{\text{pred}} = \|\mathbf{pred}_z - \text{sg}(\mathbf{q}_{\text{ste}})\|_2^2$，拉近在线预测与离散目标；
+2. 承诺损失（Commitment Loss）：$\mathcal{L}_{\text{commit}} = 0.25\,\|\mathbf{q} - \text{sg}(\mathbf{h}_y)\|_2^2$，防止码本向量远离目标分布；
+3. VICReg 方差损失（Variance）：对展平后的特征矩阵 $\mathbf{Z} \in \mathbb{R}^{N \times D}$，计算每维标准差 $\sigma_d = \sqrt{\text{Var}(Z_{\cdot, d}) + 10^{-4}}$，强迫每个维度标准差不低于 $1.0$：
+   $$
+   \mathcal{L}_{\text{var}} = \frac{1}{D}\sum_{d=1}^{D} \max(0,\; 1.0 - \sigma_d)
+   $$
+4. VICReg 协方差损失（Covariance）：对中心化后的 $\tilde{\mathbf{Z}}$ 计算协方差矩阵 $\Sigma = \frac{1}{N-1}\tilde{\mathbf{Z}}^\top \tilde{\mathbf{Z}}$，惩罚全部非对角线元素，逼迫不同特征维度正交解耦：
+   $$
+   \mathcal{L}_{\text{cov}} = \frac{1}{D}\sum_{i \neq j} \Sigma_{i, j}^2
+   $$
+5. 真理之锚（20% CE Anchor）：强制预测潜向量 $\mathbf{pred}_z$ 乘以共享词嵌入转置后能够直接预测目标词元 $y$：
+   $$
+   \mathcal{L}_{\text{CE}} = \text{CrossEntropy}(\mathbf{pred}_z \mathbf{W}_{\text{emb}}^\top,\; y)
+   $$
+
+五项加权汇总为总训练目标：
+
+$$
+\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{pred}} + \mathcal{L}_{\text{commit}} + \left(1.0\,\mathcal{L}_{\text{var}} + 0.04\,\mathcal{L}_{\text{cov}}\right) + 0.2\,\mathcal{L}_{\text{CE}}
+$$
+
+### 双网络架构与损失流
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-jepa-arch
+%%| fig-cap: "JEPA_VQ 双网络架构：Context 在线预测、Target EMA + VQ 量化与五重防坍塌损失"
+flowchart TD
+  X(["当前输入 x"]) --> CTX["Context 在线编码器<br/>8x TransformerBlock + norm_f"]
+  CTX --> PRED["LRP 残差预测器<br/>pred_z = h_x + delta"]
+
+  Y(["未来目标 y"]) --> TGT["Target 冻结编码器<br/>(无梯度 · EMA tau=0.99)"]
+  CTX -. "EMA 慢更新" .-> TGT
+  TGT --> VQ["VQ 码本寻址<br/>4096 x 320 聚类中心"]
+
+  PRED --> MSE(["1. 预测 MSE"])
+  VQ --> MSE
+  VQ --> CMT(["2. 承诺损失 0.25*MSE"])
+  PRED --> VIC(["3 & 4. VICReg<br/>方差 >= 1 + 协方差解耦"])
+  PRED --> CE(["5. 真理之锚<br/>0.2 * CrossEntropy(y)"])
+
+  classDef io fill:#f8f9fa,stroke:#64748b,stroke-width:1.4px,color:#0f172a;
+  classDef ctx fill:#e0f2fe,stroke:#0284c7,stroke-width:1.4px,color:#0f172a;
+  classDef tgt fill:#dcfce7,stroke:#16a34a,stroke-width:1.4px,color:#0f172a;
+  classDef loss fill:#fef3c7,stroke:#d97706,stroke-width:1.4px,color:#0f172a;
+
+  class X,Y io
+  class CTX,PRED ctx
+  class TGT,VQ tgt
+  class MSE,CMT,VIC,CE loss
+```
+
+---
+
+## R torch 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/jepa_model.R`（对应原仓库 `world_model/jepa_model.R` 与 `01_pretrain.R`），独立消融脚本见 `scripts/toy_ch10_jepa.R`。
+
+### 溢出保护与冻结优化
+
+打开 `R/jepa_model.R`，有三处来自真实 GPU 踩坑的工程巧思：
+
+1. VICReg 协方差矩阵的 FP16 防溢出缩放：在全量训练中，展平后的词元数 $N = B \times S$ 可达 $65{,}408$。如果先做 `matmul(z_centered$t(), z_centered)` 再除以 $N - 1$，内积累加瞬间突破 FP16 上界 `65504`。原仓库在矩阵乘法之前先除以 `sqrt(N - 1)`，即先算出 `z_scaled <- z_centered / sqrt(N - 1)` 再相乘，从数学上完全等价却彻底免疫溢出。
+2. 优化器过滤冻结参数：在构造 `optim_adamw()` 前，必须先过滤出 `requires_grad == TRUE` 的 `16.59 M` 在线参数，否则把 `9.84 M` 冻结 Target 参数也塞进优化器参数组会浪费状态显存或触发更新异常。
+3. 推理回归“直投词表”：原仓库最初曾外挂一个 2 层独立解码器 将 `pred_z` 翻译回词表，后来（`02_inference.R`）发现因为训练时已经加了 20% CE 真理之锚，直接乘自带的 `tok_emb$weight$t()` 即可完成高质量词表解码，彻底省去了外挂解码器。
+
+### 三路防坍塌消融实验
+
+下面核验 Full 规格模型的参数量（总 `26.43 M` / 可训 `16.59 M`），并在 Toy 语料上跑 16 轮三路消融对照——直观观测“纯 JEPA 坍塌 $\to$ VICReg 撑开方差 $\to$ CE 真理之锚激活词义”的逐级挽救过程：
+
+```{r}
+#| label: ch10-jepa-ablation
+source("R/config.R")
+source("R/count_parameters.R")
+source("R/tokenizer.R")
+source("R/causal_lm.R")
+source("R/jepa_model.R")
+library(coro)
+
+# 1. Full 规格参数量校验
+full_hp <- get_lab_hparams("full")
+m_full <- JEPA_VQ(
+  full_hp$vocab_size, full_hp$dim, full_hp$n_layers,
+  full_hp$n_heads, full_hp$seq_len, num_clusters = 4096L
+)
+count_parameters(m_full)
+
+# 2. 准备 Toy 语料
+texts <- readLines("data-sample/ch04_audit_corpus.txt", warn = FALSE)
+texts <- texts[nzchar(trimws(texts))]
+
+tmp_dir <- tempfile("ch10_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_pretrain.bin")
+
+writeLines(isolate_punct_spaces(texts), corpus_txt)
+uniq_chars <- length(unique(unlist(strsplit(paste(texts, collapse = ""), ""))))
+toy_vocab <- uniq_chars + 45L
+tokenizer <- BPETokenizer$new(corpus_file = corpus_txt, model_file = bpe_file, vocab_size = toy_vocab)
+invisible(pack_tokens_bin(tokenizer, texts, bin_file, block_target = 32L))
+
+ds <- BinDataset(bin_file, seq_len = 32L)
+dl <- dataloader(ds, batch_size = 6L, shuffle = TRUE, drop_last = TRUE)
+
+run_jepa_ablation <- function(label, use_vicreg, ce_coef, epochs = 16L) {
+  torch_manual_seed(42)
+  m <- JEPA_VQ(
+    vocab_size = toy_vocab, dim = 64L, n_layers = 2L, n_heads = 4L,
+    max_seq_len = 32L, num_clusters = 128L,
+    use_vicreg = use_vicreg, ce_coef = ce_coef
+  )
+  jepa_ema_sync(m)
+
+  active_params <- Filter(function(p) p$requires_grad, m$parameters)
+  opt <- optim_adamw(active_params, lr = 3e-3, weight_decay = 0.01)
+
+  hist <- vector("list", epochs)
+  for (ep in seq_len(epochs)) {
+    m$train()
+    s_pred <- 0; s_std <- 0; s_ce <- 0; nb <- 0L
+    coro::loop(for (b in dl) {
+      nb <- nb + 1L
+      opt$zero_grad()
+      out <- m(list(x = b$x$x, y = b$y))
+      out$loss$backward()
+      nn_utils_clip_grad_norm_(active_params, max_norm = 1.0)
+      opt$step()
+      jepa_ema_update(m, tau = 0.99)
+
+      s_pred <- s_pred + out$pred_loss$item()
+      s_std  <- s_std  + out$mean_std
+      s_ce   <- s_ce   + out$ce_loss$item()
+    })
+    hist[[ep]] <- data.frame(
+      epoch = ep, setting = label,
+      pred_mse = s_pred / nb,
+      feat_std = s_std / nb,
+      ce_loss  = s_ce / nb
+    )
+  }
+  do.call(rbind, hist)
+}
+
+res_pure   <- run_jepa_ablation("A. Pure JEPA (无正则/无CE)", FALSE, 0.0)
+res_vicreg <- run_jepa_ablation("B. +VICReg (无CE锚定)", TRUE,  0.0)
+res_full   <- run_jepa_ablation("C. +VICReg + 0.2 CE", TRUE, 0.2)
+
+df_ab <- rbind(res_pure, res_vicreg, res_full)
+```
+
+```{r}
+#| label: tbl-ch10-jepa-ablation
+#| tbl-cap: "第 16 轮训练结束时三路防坍塌消融实验指标"
+#| echo: false
+knitr::kable(
+  transform(df_ab[df_ab$epoch == 16L, ],
+            pred_mse = round(pred_mse, 4),
+            feat_std = round(feat_std, 4),
+            ce_loss  = round(ce_loss, 4)),
+  col.names = c("实验配置", "轮次", "预测 MSE", "潜特征标准差", "词表 CE 损失"),
+  row.names = FALSE, align = c("l", "c", "r", "r", "r")
+)
+```
+
+```{r}
+#| label: fig-ch10-collapse-ablation
+#| fig-cap: "JEPA 三路防坍塌消融：Pure JEPA 特征标准差跌至 0.017，VICReg 撑开空间后还需 20% CE 锚定词义"
+source("R/plot_theme.R")
+
+df_long <- rbind(
+  data.frame(epoch = df_ab$epoch, setting = df_ab$setting, value = df_ab$feat_std, metric = "潜特征平均标准差 (越高越防坍塌)"),
+  data.frame(epoch = df_ab$epoch, setting = df_ab$setting, value = df_ab$ce_loss,  metric = "词表解码 CE Loss (越低词义越准)")
+)
+df_long$metric <- factor(df_long$metric, levels = c("潜特征平均标准差 (越高越防坍塌)", "词表解码 CE Loss (越低词义越准)"))
+
+ggplot(df_long, aes(x = epoch, y = value, color = setting)) +
+  geom_line(linewidth = 0.95) +
+  geom_point(size = 1.6) +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_color_manual(values = c(
+    "A. Pure JEPA (无正则/无CE)" = "#dc2626",
+    "B. +VICReg (无CE锚定)" = "#d97706",
+    "C. +VICReg + 0.2 CE" = "#0284c7"
+  )) +
+  theme_stat_lab(base_size = 11.5) +
+  labs(
+    title = "JEPA 坍塌机理与防线逐级验证 (16 轮 Toy 实验)",
+    subtitle = "A 路预测 MSE 虽低至 0.0005，但标准差塌缩到 0.017 且 CE 停留在随机猜测线 (~6.0)",
+    x = "训练轮数 (Epoch)",
+    y = "指标数值",
+    color = NULL
+  )
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. “漂亮 MSE”背后的假收敛警报：
+   观察上面消融图里 `A. Pure JEPA` 的曲线，是最典型的深度学习假象：它的预测 MSE 只有 `0.0005`，看起来比完整版（`0.3224`）低了几百倍；但右侧特征标准差几乎归零（`0.017`），且词表交叉熵停在随机猜测的 $\ln(406) \approx 6.01$ 原地不动。如果只盯着单个主损失函数看日志，极其容易误以为模型已经练成。
+2. 五项损失的超参敏感性与工业地位佐证：
+   同时平衡预测 MSE、VQ 承诺、VICReg 方差、协方差与 CE 锚定五个目标，使得 JEPA 的训练对学习率和损失权重极其敏感。更值得深思的是：无论第 9 章的对比学习还是本章的 JEPA，最终都不得不重新引入“交叉熵（CE）安全网/真理之锚”才得以稳定词级语义——这从反面印证了标准交叉熵自回归在工业界至今难以撼动的基础地位。
+3. 全量 1300 题上的独特优势（约束满足领先全场）：
+   虽然全量 `JEPA VQ` 的总准确率（`27.92%`，`363 / 1300`）在五类模型中略微落后，但重绘它与 Causal LM 在关键子维度上的实测表现后，可以清楚看到 VQ 离散码本的规整力量：
+
+```{r}
+#| label: fig-ch10-jepa-profile
+#| fig-cap: "stat-llm-lab 实测 1300 题对比：JEPA VQ 在约束满足与格式遵循上大幅领先"
+df_jepa <- data.frame(
+  task = rep(c("约束满足", "格式遵循", "数字规律", "常识知识", "事实回忆", "反向回忆", "干扰项识别"), times = 2),
+  model = rep(c("JEPA VQ (26.43M)", "Causal LM (15.08M)"), each = 7),
+  acc = c(
+    42.0, 30.0, 30.0, 39.0, 18.0, 16.0, 20.0,
+    22.0, 16.0, 20.0, 38.0, 22.0, 24.0, 28.0
+  )
+)
+df_jepa$task <- factor(df_jepa$task, levels = rev(c("约束满足", "格式遵循", "数字规律", "常识知识", "事实回忆", "反向回忆", "干扰项识别")))
+
+ggplot(df_jepa, aes(x = task, y = acc, fill = model)) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  coord_flip() +
+  scale_fill_manual(values = c("JEPA VQ (26.43M)" = "#8b5cf6", "Causal LM (15.08M)" = "#94a3b8")) +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "JEPA VQ 离散码本对结构化约束任务的增益",
+    subtitle = "数据来源：stat-llm-lab 1300 题评测实录；约束满足高达 42.0%（五强最高）",
+    x = NULL,
+    y = "准确率 (%)",
+    fill = NULL
+  )
+```
+
+   将高维表征强制吸附到 `4096` 个离散码本聚类中心后，模型舍弃了一部分精细的记忆召回细节（事实回忆 `18.0%`、干扰项识别 `20.0%`），却换来了极强的结构化正则约束能力，因此在约束满足（`42.0%` vs `22.0%`）、格式遵循（`30.0%` vs `16.0%`）与数字规律（`30.0%` vs `20.0%`）上名列前茅。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/jepa_model.R` | `VQLayer`、`JEPA_VQ` 与 EMA 同步更新函数 | `world_model/jepa_model.R`、`01_pretrain.R` |
+| `scripts/toy_ch10_jepa.R` | 参数统计与三路防坍塌消融实验脚本 | — |

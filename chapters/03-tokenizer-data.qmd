@@ -1,0 +1,336 @@
+# BPE 分词与数据清洗 {#sec-tokenizer-data}
+
+前两章我们搭好了模型的神经网络骨架。但在真正送入训练之前，还有一道决定模型上限的关卡：如何把互联网上杂乱、重复、格式各异的自然语言，转化为高信噪比、紧凑对齐的整数词元流？
+
+在 `stat-llm-lab` 的实验中，15M~26M 级别小模型之所以能表现出一定的常识与专业问答能力，核心功臣往往不是把层数再加两层，而是果断抛弃低信息密度的通用网络语料、改用“Wiki 图谱合成 + 通识百科合成”双路高密度短文，并配以四重过滤与全局打包的语料工程流水线。
+
+## 统计直觉与问题提出
+
+### 为何需要 BPE 分词
+
+面向中文与技术混合语料，分词粒度通常面临两难：
+
+- 按单字切分：词表虽小（几千个常用汉字即可覆盖），但序列长度会急剧拉长，有限的 $S = 512$ 上下文窗口装不下几段完整推理，而且单个字无法直接绑定“深度学习”“注意力”这类稳定概念；
+- 按词典整词切分：遇到新造词、代码变量或生僻专业术语时会大量触发未登录词 `<UNK>`，且词表容易膨胀到数十万，把宝贵的嵌入层参数全部吸干。
+
+字节对编码（Byte-Pair Encoding, BPE）提供了一条统计学上的折中路径：从单字符出发，反复统计语料中相邻出现频率最高的符号对并合并为新词元，直到词表达到预设规模 $V = 2^{14} = 16384$。高频搭配被压缩成单个整数，低频生僻词则平滑退化为子词或单字，在压缩率与 `<UNK>` 比例之间取得平衡。
+
+### 弃用网文与双路合成
+
+对于千亿参数模型，直接喂入 TB 级通用网页语料是可行策略；但对于单卡 1~2 小时预算的 15M 小模型，语料的信息密度几乎直接决定了模型能不能学会说人话。
+
+在项目早期，笔者图省事直接选用了开源的 [Minimind](https://github.com/jingyaogong/minimind)（small 数据集）来训练 15M 模型，结果效果一塌糊涂——不仅事实问答错漏百出，生成文本还经常逻辑断裂、夹杂大量无意义套话。排查下来原因并不复杂：`Minimind` 等通用开源预训练语料里充斥着大量低信息密度的网络数据（营销文案、网页导航碎片、缺乏核心定义与因果推理的口水长文）。大模型参数多、算力足，可以靠尺度慢慢“过滤”这些稀释信号；但 15M 模型的参数记忆预算非常紧俏，低密度网络文本一涌进来，就会把有限的权重容量全部占满。
+
+痛定思痛后，我们彻底弃用了这类低信息密度的开源网络数据集，只保留“Wiki 图谱合成 + 通识百科合成”这两路纯合成语料（对应 `tidydata/08_crawler.r`、`08_translate_concept.R` 与 `08_translate_concept_qwen.R`），模型在预训练阶段的收敛质量与下游问答稳定性才真正站稳。具体做法如下：
+
+1. 抓取概念关系图：从英文 Wikipedia 种子词条（`Data_science`、`China`、`Outline of academic disciplines`）出发，利用 `rvest` 爬取正文超链接，过滤 `File:`、`Category:` 等非词条页面，得到有向边 `(from -> to)`。
+2. PageRank 筛选核心概念：用 `igraph::graph_from_data_frame()` 建图并计算 `page_rank(g)$vector`。相比盲目全站爬取，PageRank 能按拓扑中心度把“贝叶斯定理”“梯度下降”这类处于知识网络枢纽的词条排在最前面，优先截取前 30,000 个核心概念。
+3. 教师模型结构化短文合成：出于成本考量，合成教师统一选用性价比极高的 `Qwen 3.7 flash`（输入 0.2 元 / 百万 Tokens，输出 0.8 元 / 百万 Tokens，设 `temperature = 0.3`）。将概念按 PageRank 排序后每 20 个打包成一批，通过 `httr2` 异步并发请求，要求严格返回 JSON 数组，并用系统提示词明确限定每条概念生成 8~15 句紧凑中文解析，覆盖四个维度：核心定义、关键机理、实际应用场景、以及与上下游概念的关联。
+
+为什么要专门限定教师模型生成“简短紧凑、纯中文为主”的百科短文，而不是直接拿几千上万字的原始长篇维基百科、或者中英夹杂的通用网络语料来训练？对 15M~26M 级别的小参数语言模型而言，收敛复杂度与高信息密度同样重要：
+
+1. 大幅压低英文与数字占比，收窄符号空间：为了降低语料复杂度，预训练语料绝大部分都是简体中文，英文与数字占比极小（能用中文表述的概念、年代与数量尽量不用外文缩写或大段数值表格替代）。这样可以避免 $V = 16384$ 的有限词表被英文大小写变体和数字组合大量摊薄，把宝贵的词表和模型参数集中留给高频中文概念与语义搭配。
+2. 完整落入 `SEQ_LEN = 512` 上下文窗口：一段 10 句左右的中文概念解析大约只有 200~400 个 Token，整条知识的“定义—原理—应用—关联”能够完整装进单次前向传播的 512 窗口内。而动辄上万字的长文一旦超过 512，就会被硬生生切碎成彼此割裂的片段，后半段推理完全看不到前半段的前提定义。
+3. 匹配小模型的参数记忆密度：15M 参数的总记忆预算非常有限。网络长文里的修辞铺垫、水词套话和逸闻趣事会严重稀释梯度信号；结构化短文则把单位 Token 的知识密度拉满，让模型在有限训练步数内快速建立起准确的概念映射。
+4. 避开网页结构噪声：直接用低温度合成的纯净中文说明，从源头上绕开了原始网页和维基抓取中常见的参考文献标记、信息框表格碎片和排版混乱问题。
+
+这套“20 个概念合批 + 紧凑中文短文”的做法也让合成总成本非常可控。按 `Qwen 3.7 flash`（输入 0.2 元/M、输出 0.8 元/M）结合本书全量语料规模（`zhwiki_tokens_16384.bin` 净留存约 `1.835 亿` 训练 Token）大致估算：
+
+1. 输出费用占绝对大头：若计入 JSON 结构字段以及约 10%~20% 的清洗过滤与重试损耗，教师模型侧累计输出约 `2.0 亿 ~ 2.3 亿` Tokens（`200 ~ 230 M`），输出费用约为 `160 ~ 184` 元（若按净留存 `183.5 M` 算理论下限为 `146.8` 元）。
+2. 输入费用被批量摊薄：每批携带约 `500 ~ 750` Input Tokens（系统指令 + 20 个词条）可换回 `6,000 ~ 8,000` Output Tokens，输入输出比约 `1 : 10`，累计输入仅 `1,700 万 ~ 2,500 万` Tokens（`17 ~ 25 M`），费用仅 `3.4 ~ 5.0` 元。
+3. 总体预算估算：整套 `1.835 亿` Token 合成语料的 API 总花费大约在 `150 ~ 190` 元（留出重跑冗余通常也在 200 元以内）；如果只先跑通前 `30,000` 个核心词条做原型验证（约 `10.5 M` 输出 + `0.9 M` 输入），更是不到 9 元即可拿下。
+
+即便改用双路合成语料，实际抓取、批量并发生成与多轮合并的过程中依然会产生近重复条目、残余格式标记或偶发繁体/译名噪声，因此拿到这两路合成语料后，仍需要一套严格的去重、清洗与紧凑打包流水线来兜底。接下来我们先看清重复与脏数据会带来什么后果，再逐一拆解去重、清洗与 Packing 的数学原理。
+
+## 核心数学与架构图解
+
+### 为何要做近似去重
+
+在工程实践中，文档去重往往是收益最高、却最容易被新手忽略的一步。如果语料中充斥着大量完全重复或高度相似的段落，小参数模型会立刻暴露出三个严重后果：
+
+1. 挤占有限记忆容量：15M 模型的参数总量非常紧缺，重复出现几十次的网页免责声明、新闻通稿或模板套话，会在梯度更新中占据主导地位，迫使模型把宝贵的权重用来死记硬背这些冗余文本，挤占真正学科知识的表征空间。
+2. 诱导“复读机”退化与 Loss 虚低：重复样本越多，模型越容易学会“只要看到前半句就无脑背诵后半句”，推理时更容易陷入重复循环生成；同时训练 Loss 会因为模型背熟了重复文本而虚低，掩盖泛化能力的真实不足。
+3. 破坏独立同分布假设与评估可信度：大量拷贝会让某些主题在词频统计和梯度方向上产生严重偏斜，后续的 BPE 词表合并和模型评测也会被少数重复模板绑架。
+
+既然要去重，为什么不能直接对每篇文章算一次 MD5 或 SHA256 哈希，把哈希值一样的删掉就完事了？因为真实语料里的冗余大多是“近似重复”——例如同一段百科简介被不同网站转载时，只改了几个标点、添了一句来源说明，或者替换了一两个同义词。全文哈希只要差一个字节就会彻底失效，必须改用能度量集合重合比例的近似去重算法。
+
+### MinHash 与 LSH 原理
+
+在数十万篇文档中做两两比对，直接计算集合 Jaccard 相似度 $s = \frac{|A \cap B|}{|A \cup B|}$ 的复杂度为 $O(N^2)$，内存与时间均不可承受。局部敏感哈希（LSH）配合 MinHash 指纹将该过程降为近似线性复杂度：
+
+1. 对每篇文档提取 $k$-gram 切片集合，用 $n$ 个独立随机哈希函数生成长度为 $n$ 的最小哈希签名矩阵（原仓库取 `n_hashes = 100`）；
+2. 将签名向量均分为 $b$ 个条带（Bands），每个条带包含 $r$ 行（原仓库取 `bands = 20`，`rows_per_band = 5`）；
+3. 只要两篇文档在任意一个条带的 $r$ 行签名完全一致，就认为它们发生桶碰撞并进入候选池。
+
+设两篇文档真实的集合相似度为 $s$，单行签名相等的概率恰好为 $s$，那么在一个条带内 $r$ 行全相等的概率为 $s^r$，在 $b$ 个条带中至少发生一次碰撞的概率（S-曲线）为：
+
+$$
+P(\text{碰撞} \mid s) = 1 - \left(1 - s^r\right)^b
+$$
+
+当 $b = 20, r = 5$ 时，碰撞拐点约为 $(1/b)^{1/r} = (1/20)^{1/5} \approx 0.549$。下面用 `ggplot2` 直观绘制该参数配置下的概率曲线：
+
+```{r}
+#| label: fig-ch03-lsh-scurve
+#| fig-cap: "MinHash + LSH 条带参数对候选碰撞概率的影响（b=20, r=5 为原仓库设定）"
+source("R/plot_theme.R")
+
+s_grid <- seq(0, 1, length.out = 201)
+configs <- list(
+  list(label = "b=10, r=10 (偏保守)", b = 10, r = 10),
+  list(label = "b=20, r=5 (实验默认)", b = 20, r = 5),
+  list(label = "b=25, r=4 (偏宽松)", b = 25, r = 4)
+)
+
+df_s <- do.call(rbind, lapply(configs, function(cfg) {
+  data.frame(
+    jaccard = s_grid,
+    prob = 1 - (1 - s_grid^cfg$r)^cfg$b,
+    config = cfg$label
+  )
+}))
+
+ggplot(df_s, aes(x = jaccard, y = prob, color = config)) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 0.8, linetype = "dashed", color = "gray40") +
+  annotate("text", x = 0.81, y = 0.18, label = "复核阈值 s = 0.8", hjust = 0, size = 3.5) +
+  scale_color_brewer(palette = "Set1") +
+  theme_stat_lab(base_size = 12) +
+  labs(
+    title = "MinHash + LSH 候选对召回 S-曲线",
+    subtitle = "总哈希数 n = 100 时不同条带划分的灵敏度对比",
+    x = "文档间真实 Jaccard 相似度 (s)",
+    y = "至少在一个条带碰撞的概率",
+    color = NULL
+  )
+```
+
+可以看到，在 $b = 20, r = 5$ 下，相似度 $s = 0.8$ 的近重复文档几乎以 $100\%$ 的概率落入候选池并接受精确 Jaccard 复核；而相似度低于 $0.3$ 的无关文档碰撞概率不到 $5\%$，极大降低了后续精确比对的算力浪费。
+
+### 二进制 Packing 原理
+
+把语料清洗、去重并用 BPE 编码为整数序列之后，最后一个关键问题是如何落盘存储并高效喂给训练器。如果直接存成文本或 JSONL，训练时每轮 Epoch 都要让 CPU 重新做字符串解析和分词，GPU 只能停下来干等；如果每篇文章单独填充 `<PAD>` 对齐到 `SEQ_LEN = 512`，一篇 180 token 的短文就要浪费超过 64% 的无效填充计算。
+
+全局二进制 Packing 通过“两字节定长编码 + 无缝拼接 + 末端对齐”同时解决这两个瓶颈：
+
+1. 为什么用 2 字节无符号整数（`uint16`）存储？由于词表规模 $V = 16384 < 65535$，每个 Token ID 完全可以装进 2 个字节（16 位无符号整数），而 R 默认的 `integer` 占用 4 字节。采用 2 字节小端序写入（`writeBin(..., size = 2L, endian = "little")`），磁盘占用与后续 I/O 吞吐量直接减半。在原仓库的 `zhwiki_tokens_16384.bin` 中，约 1.835 亿个训练 Token 仅占 367 MB。
+2. 如何在拼接多篇文章时不让语义串台？把每篇文章编码后的 ID 序列尾部紧接一个 `<EOS>` 结束标记（`eos_idx = 4L`），然后首尾相接地拼成一条连续的一维长序列。`<EOS>` 相当于向模型发出明确信号：“上一条概念到这里结束，下一个词元开始是全新的独立语境。”
+3. 为什么只在全文件最末尾补一次 `<PAD>`？只有在整条 Token 流全部写完后，若总长度不能被 `SEQ_LEN = 512` 整除，才在文件最末尾补上少量 `<PAD>` 使其严格对齐 `512` 的整数倍。这样一来，训练时的 `BinDataset`（第 5 章详解）不需要把整份 367 MB 文件读入内存，只需按固定字节偏移 `offset = (i - 1) * 512 * 2` 调用 `seek()` 与 `readBin()`，即可实现 $O(1)$ 随机读取且零字节截断风险。
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-packing-compare
+%%| fig-cap: "单篇独立填充（浪费算力）与全局二进制 Packing（紧凑连续 + O(1) 字节寻址）对比"
+%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 14, 'rankSpacing': 20, 'padding': 8}}}%%
+flowchart TB
+  subgraph BAD["传统单篇 Padding（每篇补齐 512）"]
+    direction LR
+    B1["文章 1 (180) + PAD (332)"] --- B2["文章 2 (220) + PAD (292)"]
+  end
+
+  subgraph GOOD["全局二进制 Packing（2-byte uint16 连续流）"]
+    direction LR
+    G1["文章 1 (180)"] --> E1["EOS"] --> G2["文章 2 (220)"] --> E2["EOS"] --> G3["文章 3 ..."] --> PAD["末端 PAD 对齐 512"]
+  end
+
+  classDef bad fill:#fee2e2,stroke:#dc2626,stroke-width:1.2px,color:#0f172a;
+  classDef doc fill:#e0f2fe,stroke:#0284c7,stroke-width:1.2px,color:#0f172a;
+  classDef eos fill:#fef3c7,stroke:#d97706,stroke-width:1.2px,color:#0f172a;
+  classDef pad fill:#f1f5f9,stroke:#64748b,stroke-width:1.2px,color:#0f172a;
+
+  class B1,B2 bad
+  class G1,G2,G3 doc
+  class E1,E2 eos
+  class PAD pad
+```
+
+### 语料清洗打包流程
+
+解决完近似重复问题，还需要应对三类常见质量隐患：如果任由繁体字和 HTML 标签混入，有限的 $2^{14}$ 词表会被拆得支离破碎；如果保留大量“请根据以下文本回答……”之类的提示词模板泄露，模型会学会模仿提问套话而不是输出知识；如果放任几十 token 的短文本各自填充 `<PAD>` 对齐到 `SEQ_LEN = 512`，超过 80% 的矩阵乘法算力都会浪费在无意义的填充符上。
+
+为此，原仓库将清洗、去重、分词与紧凑打包串成一条完整流水线：
+
+```{mermaid}
+%%| echo: false
+%%| label: fig-data-pipeline
+%%| fig-cap: "双路合成语料清洗、去重、语义过滤与全局 Packing 流水线"
+%%{init: {'themeVariables': {'fontSize': '13px'}, 'flowchart': {'nodeSpacing': 16, 'rankSpacing': 24, 'padding': 8}}}%%
+flowchart TD
+  subgraph SRC["高密度双路合成语料"]
+    direction LR
+    S1["Wiki 图谱合成<br/>PageRank Top-30,000"]
+    S2["通识百科合成<br/>China / 学科大纲"]
+  end
+
+  subgraph CLEAN["四重流式清洗与审计"]
+    direction LR
+    C1["1. 基础规范化<br/>HTML / 引号 / 换行"] --> C2["2. 双轨规则过滤<br/>纯度 · 繁体 · 译名"] --> C3["3. MinHash + LSH<br/>Jaccard >= 0.8"] --> C4["4. 语义过滤<br/>MiniLM 相似度"]
+  end
+
+  subgraph PACK["分词与二进制流打包"]
+    direction LR
+    P1["标点隔离<br/>clean_text_internal"] --> P2["BPE 词表与编码<br/>V = 16384"] --> P3["全局 Packing<br/>尾接 EOS · 对齐 512"]
+  end
+
+  AUD(["audit_log 审计日志"])
+
+  SRC --> C1
+  C4 --> P1
+  C2 -. "拦截原因" .-> AUD
+
+  classDef src fill:#e0f2fe,stroke:#0284c7,stroke-width:1.5px,color:#0f172a;
+  classDef cln fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#0f172a;
+  classDef pck fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#0f172a;
+  classDef aud fill:#fee2e2,stroke:#dc2626,stroke-width:1.5px,color:#0f172a;
+
+  class S1,S2 src
+  class C1,C2,C3,C4 cln
+  class P1,P2,P3 pck
+  class AUD aud
+```
+
+---
+
+## R 源码拆解与示例
+
+本章提炼后的教学模块位于 `R/data_cleaning.R` 与 `R/tokenizer.R`，完整可运行脚本见 `scripts/toy_ch03_tokenizer_data.R`。
+
+### 清洗审计与去重实战
+
+`R/data_cleaning.R` 将原仓库 `tidydata/01_clean_data.R`、`filter_lines.R` 与 `02_deduplication.R` 的核心逻辑收敛为两个高可读函数：`audit_dirty_rules()` 与 `dedup_minhash_lsh()`。
+
+1. 双轨审计设计：不静默丢弃数据，而是返回保留标记 `keep` 与具体拦截标签（如 `Traditional_Chinese`、`Foreign_Translit_Name`、`Prompt_Leak`、`Low_Han_Purity`、`Too_Short`），方便统计各来源语料的污染比例。
+2. 英文/中文标点与译名间隔号过滤：针对小模型记不住长外文音译名的问题，原仓库使用 `[汉字]+[·•‧][汉字]+` 正则直接拦截带有密集译名的噪声片段。
+3. 桶大小上限保护：在 LSH 碰撞统计中限定 `cnt <= 1000`，避免大量完全相同的短模板句掉进同一哈希桶后触发 `combn(idx, 2)` 组合爆炸。
+
+通过上述三道设计，既能揪出改写了一两个词的近似重复（如示例语料中的第 6 篇与第 14 篇），又能把每一条被拦截样本的淘汰原因留痕审计，避免“盲删”误伤正常知识。
+
+下面以微缩形式演示这一思路中的关键一步——用 `igraph` 在小型概念关系图上计算 PageRank 并挑选核心词条，然后对 20 篇示例语料 `data-sample/ch03_toy_corpus.jsonl` 运行清洗与去重（原仓库语义过滤阶段 `03_semantic_filter.R` 需外挂多语言 MiniLM 权重，本 Toy 演示聚焦图谱筛选与前三重纯 R 流程）：
+
+```{r}
+#| label: ch03-pagerank-demo
+library(igraph)
+
+# 模拟 Wikipedia 概念跳转关系边 (from -> to)
+edges <- data.frame(
+  from = c("Deep_learning", "Deep_learning", "Transformer", "Transformer",
+           "Attention", "RoPE", "Bayes_theorem", "Gradient_descent", "Transformer"),
+  to   = c("Transformer", "Gradient_descent", "Attention", "RoPE",
+           "Deep_learning", "Attention", "Deep_learning", "Deep_learning", "Bayes_theorem")
+)
+
+g <- graph_from_data_frame(edges, directed = TRUE)
+pg <- sort(page_rank(g)$vector, decreasing = TRUE)
+print(round(pg, 4))
+```
+
+```{r}
+#| label: ch03-clean-dedup
+source("R/data_cleaning.R")
+library(jsonlite)
+
+lines <- readLines("data-sample/ch03_toy_corpus.jsonl", warn = FALSE)
+df <- rbindlist(lapply(lines, jsonlite::fromJSON), fill = TRUE)
+df[, clean_text := clean_text_vec(text)]
+
+# 1. 双轨规则过滤
+audit_res <- audit_dirty_rules(df$clean_text, min_chars = 25L, min_han_ratio = 0.5)
+df <- cbind(df, audit_res)
+audit_summary <- df[, .(篇数 = .N), by = .(处理结果 = reason)]
+
+# 2. MinHash + LSH 近重复检测
+df_pass <- df[keep == TRUE]
+dedup_res <- dedup_minhash_lsh(
+  df_pass$clean_text,
+  n_hashes = 100L, bands = 20L, shingle_k = 4L, jaccard_thresh = 0.6
+)
+
+clean_texts <- df_pass$clean_text[dedup_res$keep_idx]
+cat(sprintf("清洗+去重后保留语料: %d / %d 篇\n", length(clean_texts), nrow(df)))
+```
+
+```{r}
+#| label: tbl-ch03-audit
+#| tbl-cap: "20 篇教学语料的双轨规则清洗判定汇总"
+#| echo: false
+knitr::kable(audit_summary, align = c("l", "r"))
+```
+
+```{r}
+#| label: tbl-ch03-dedup
+#| tbl-cap: "MinHash + LSH 检出的近重复文档对"
+#| echo: false
+knitr::kable(
+  transform(dedup_res$pairs, jaccard = round(jaccard, 3)),
+  col.names = c("文档 A", "文档 B", "4-gram Jaccard 相似度"),
+  row.names = FALSE, align = c("c", "c", "r")
+)
+```
+
+### BPE 与二进制打包
+
+打开 `R/tokenizer.R`（对应原仓库 `utils/BPETokenizer.R` 与 `utils/token_prep.R`），有三个容易被忽略却决定下游训练能否跑通的关键工程细节：
+
+1. C++ 0-based 与 R 1-based 索引桥接：`tokenizers.bpe` 底层 C++ 引擎的特殊词元编号为 `pad_id = 0, unk_id = 1, bos_id = 2, eos_id = 3`，而 R `torch` 的 `nn_embedding` 从 `1` 开始索引。因此 `encode()` 必须在返回值上整体 `+ 1L`（对应 `pad_idx = 1L, unk_idx = 2L, bos_idx = 3L, eos_idx = 4L`），而 `decode()` 传给 C++ 前必须整体 `- 1L`。
+2. 标点隔离与解码空格还原：如果不做预处理，汉字与紧邻的逗号、句号会被直接统计进同一个词元，极大浪费 $2^{14}$ 词表名额。`isolate_punct_spaces()` 在中英文标点两侧插入空格再训练 BPE，确保标点成为独立词元；解码时再通过 Perl 前后向断言正则精准去掉汉字与汉字、汉字与中文标点间的多余空格。
+3. 2-byte 小端流与全局 Packing：由于词表大小 $V = 16384 < 32768$，每个 Token ID 只需 2 字节（`size = 2L, endian = "little"`）即可无损存储。每篇文章编码后直接拼接 `EOS` 并连续写入 `.bin` 文件，只在全文件最末尾补齐少数 `PAD` 对齐 `SEQ_LEN = 512` 的整数倍，避免每篇文章单独填充带来的海量无效计算。
+
+下面对清洗后的语料训练微型 BPE 分词器，完成编码解码往返验证与二进制 Packing：
+
+```{r}
+#| label: ch03-bpe-pack
+source("R/tokenizer.R")
+
+tmp_dir <- tempfile("ch03_book_")
+dir.create(tmp_dir, recursive = TRUE)
+corpus_txt <- file.path(tmp_dir, "corpus.txt")
+bpe_file   <- file.path(tmp_dir, "toy_bpe.model")
+bin_file   <- file.path(tmp_dir, "toy_tokens.bin")
+
+writeLines(isolate_punct_spaces(clean_texts), corpus_txt)
+tokenizer <- BPETokenizer$new(
+  corpus_file = corpus_txt,
+  model_file = bpe_file,
+  vocab_size = 420L
+)
+
+sample_str <- "贝叶斯定理通过先验概率与似然函数更新后验分布。"
+ids <- tokenizer$encode(sample_str)
+restored <- tokenizer$decode(ids)
+
+cat("原句:", sample_str, "\n")
+cat("IDs :", paste(ids, collapse = " "), "\n")
+cat("还原:", restored, "\n")
+
+eval_res <- evaluate_tokenizer(tokenizer, clean_texts)
+cat(sprintf("UNK 占比: %.2f%% | 每百字耗费 Token: %.1f\n",
+            eval_res$unk_ratio * 100, eval_res$compression_ratio * 100))
+
+pack_res <- pack_tokens_bin(tokenizer, clean_texts, bin_file, block_target = 64L)
+cat(sprintf("Packing | 有效 Token: %d | 末端 PAD: %d | 文件字节: %d bytes\n",
+            pack_res$raw_tokens, pack_res$pad_tokens, pack_res$file_bytes))
+```
+
+---
+
+## 实验复盘与踩坑实录
+
+1. 小模型吃不消低信息密度的开源网络语料（Minimind 负结果复盘）：
+   项目早期曾直接使用 `Minimind`（small 数据集）训练 15M 模型，结果产出几乎不可用：大量低信息密度的网络口水文和碎片化对话迅速占满了有限参数，模型学不到稳定的概念边界。直到彻底拿掉这类开源网络数据、只保留“Wiki 图谱合成 + 通识百科合成”两路高密度短文后，15M 底座的收敛表现与问答质量才算稳定下来。
+2. 无空格中文导致 `tokenize_ngrams` 静默失灵的陷阱：
+   在英文语料或已经分词的文本上，直接调用 `textreuse::tokenize_ngrams(txt, n = 5)` 可以按单词切出 5-gram。但面对未分词的连续中文段落，该函数会先按空白符切分，整段中文可能只被当作 1 个超长“单词”，导致返回的 5-gram 为空向量进而跳过整篇文档的去重。本书在 `R/data_cleaning.R` 中改用字符级滑动窗口 `make_char_shingles(txt, k = 4)` 彻底消除了这一盲区。
+3. BPE 词表下限与字符集覆盖约束：
+   调用 `tokenizers.bpe::bpe()` 训练分词器时，如果语料包含 $C$ 个唯一字符，目标 `vocab_size` 必须严格大于 $C + 5$（保留特殊词元与基础字符），否则 C++ 底层会直接报错中止。即便对于这 14 篇微缩语料，唯一字符也已达到 303 个；在实际以简体中文为主、英文与数字占比极小的全量语料（涵盖数千常用汉字及少量标点符号）中，选用 $V = 2^{14} = 16384$ 才能留出充足的常见双字、三字高频词合并空间。
+4. 未对齐的标点隔离会摧毁后续训练：
+   如果在训练 BPE 时做了 `isolate_punct_spaces()`，但在流式打包 `.bin`（如 `token_prep.R`）或推理编码时忘了对输入文本做同样的标点隔离，同一段话切出的 Token 序列就会完全漂移。因此我们在 `BPETokenizer` 的 `encode()` 与 `encode_raw()` 内部强制统一调用 `isolate_punct_spaces()`，从接口层面杜绝训练与推理切分不一致的隐患。
+
+---
+
+## 本章代码与原仓库映射
+
+| 本书文件 | 说明 | `stat-llm-lab` 原文件 |
+|---|---|---|
+| `R/data_cleaning.R` | 双轨规则审计、中文字符 Shingle 与 MinHash+LSH 去重 | `tidydata/01_clean_data.R`、`02_deduplication.R`、`filter_lines.R` |
+| `R/tokenizer.R` | `BPETokenizer` 与 2-byte 二进制 Packing 工具 | `utils/BPETokenizer.R`、`utils/token_prep.R` |
+| `data-sample/ch03_toy_corpus.jsonl` | 含脏样本与近重复样本的 20 篇教学语料 | — |
+| `scripts/toy_ch03_tokenizer_data.R` | 第 3 章端到端独立可运行脚本 | — |
