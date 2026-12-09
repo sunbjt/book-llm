@@ -32,4 +32,4 @@
 - `data-sample/ch05_toy_sft.jsonl`：第 5 章指令微调与 `loss_mask` 屏蔽示例问答对。
 - `data-sample/ch13_toy_benchmark.jsonl`：从全量 1300 题抽取的 14 道跨类别选择题，供第 11 章数据集审计与长度偏置消融验证。
 
-若需复现完整 15M–28M 参数规模的全量预训练与 SFT 微调，可从 HuggingFace 数据集项目 [sunbjt/Rtomic](https://huggingface.co/datasets/sunbjt/Rtomic) 获取原始数据（包含约 `800M` 预训练文件 `data/raw/pretrain_clean.jsonl` 与 `3000` 条对话微调文件 `data/raw/qa_no_think.jsonl`），并对照原仓库 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab) 切换 `get_lab_hparams("full")` 配置运行。
+若需复现完整 15M–28M 参数规模的全量预训练与 SFT 微调，可从魔搭社区（ModelScope，大陆下载推荐）[sunbjt/data-stat-llm-lab](https://modelscope.cn/datasets/sunbjt/data-stat-llm-lab) 获取原始数据（包含约 `800M` 预训练文件 `data/raw/pretrain_clean.jsonl` 与 `3000` 条对话微调文件 `data/raw/qa_no_think.jsonl`），并对照原仓库 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab) 切换 `get_lab_hparams("full")` 配置运行。

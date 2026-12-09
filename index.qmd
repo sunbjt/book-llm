@@ -71,4 +71,4 @@ flowchart LR
 ## 代码与资源说明
 
 - 本书仓库中的 `R/` 与 `scripts/` 目录存放经重构精简的教学版主干代码，与各章正文严格同步；完整实验历史可参阅原仓库 [`stat-llm-lab`](https://github.com/sunbjt/stat-llm-lab)。
-- 轻量化示例语料、Checkpoint 训练日志与测试题子集随书附带在 `data-sample/` 目录；全量语料与预训练权重可通过附录 A 提供的 HuggingFace 链接获取。
+- 轻量化示例语料、Checkpoint 训练日志与测试题子集随书附带在 `data-sample/` 目录；全量语料与预训练权重可通过附录 A 提供的魔搭社区（ModelScope）或 HuggingFace 链接获取。

@@ -33,4 +33,4 @@ quarto render --to typst
 ## 与 `stat-llm-lab` 的关系
 
 - `stat-llm-lab` 保留完整实验历史、全量训练脚本与原始调研记录；
-- `book-llm` 在此基础上提炼出**教学主干代码**（`R/` + `scripts/`）与可执行的**微缩 CPU 示例**，全量语料与预训练权重可通过 HuggingFace 获取。
+- `book-llm` 在此基础上提炼出**教学主干代码**（`R/` + `scripts/`）与可执行的**微缩 CPU 示例**，全量语料与预训练权重可通过[魔搭社区（ModelScope）](https://modelscope.cn/datasets/sunbjt/data-stat-llm-lab)或 [HuggingFace](https://huggingface.co/datasets/sunbjt/Rtomic) 获取。

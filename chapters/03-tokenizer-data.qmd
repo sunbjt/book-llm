@@ -23,9 +23,12 @@
 
 痛定思痛后，我们彻底弃用了这类低信息密度的开源网络数据集，只保留“Wiki 图谱合成 + 通识百科合成”这两路纯合成语料（对应 `tidydata/08_crawler.r`、`08_translate_concept.R` 与 `08_translate_concept_qwen.R`），模型在预训练阶段的收敛质量与下游问答稳定性才真正站稳。具体做法如下：
 
-1. 抓取概念关系图：从英文 Wikipedia 种子词条（`Data_science`、`China`、`Outline of academic disciplines`）出发，利用 `rvest` 爬取正文超链接，过滤 `File:`、`Category:` 等非词条页面，得到有向边 `(from -> to)`。
+1. 抓取概念关系图：从英文 Wikipedia 种子词条（`Data_science`、`Deep_Learning`、`China`、`Statistics`、`Machine_Learning`、`Outline of academic disciplines`）出发，利用 `rvest` 爬取正文超链接，过滤 `File:`、`Category:` 等非词条页面，得到有向边 `(from -> to)`。
 2. PageRank 筛选核心概念：用 `igraph::graph_from_data_frame()` 建图并计算 `page_rank(g)$vector`。相比盲目全站爬取，PageRank 能按拓扑中心度把“贝叶斯定理”“梯度下降”这类处于知识网络枢纽的词条排在最前面，优先截取前 30,000 个核心概念。
-3. 教师模型结构化短文合成：出于成本考量，合成教师统一选用性价比极高的 `Qwen 3.7 flash`（输入 0.2 元 / 百万 Tokens，输出 0.8 元 / 百万 Tokens，设 `temperature = 0.3`）。将概念按 PageRank 排序后每 20 个打包成一批，通过 `httr2` 异步并发请求，要求严格返回 JSON 数组，并用系统提示词明确限定每条概念生成 8~15 句紧凑中文解析，覆盖四个维度：核心定义、关键机理、实际应用场景、以及与上下游概念的关联。
+3. 教师模型结构化短文合成：出于成本考量，合成教师统一选用性价比极高的 `Qwen 3.7 flash`（输入 0.2 元 / 百万 Tokens，输出 0.8 元 / 百万 Tokens，设 `temperature = 0.2~0.3` 并关闭 `enable_thinking = FALSE` 以省去思维链开销）。将概念按 PageRank 排序后每 20 个打包成一批，通过 `httr2::req_perform_parallel()` 异步并发请求；系统提示词仅围绕三项硬性约束展开（完整原文见 `tidydata/08_translate_concept_qwen.R`）：
+   - **角色与语种**：要求模型以技术百科作者身份，将英文词条译为高密度、严谨的简体中文；
+   - **四维结构与篇幅**：每条依次覆盖“概念定义 → 核心机理 → 实际应用与优势 → 上下游关联”，限定 `10–15` 句（明确禁止一句流 `Do NOT write a one-liner`）；
+   - **纯 JSON 约束**：禁止输出 Markdown 围栏或解释废话，严格返回包含 `name`、`name_cn`、`explanation`、`pagerank` 四个字段的 JSON 数组。
 
 为什么要专门限定教师模型生成“简短紧凑、纯中文为主”的百科短文，而不是直接拿几千上万字的原始长篇维基百科、或者中英夹杂的通用网络语料来训练？对 15M~26M 级别的小参数语言模型而言，收敛复杂度与高信息密度同样重要：
 
